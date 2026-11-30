@@ -54,6 +54,12 @@ int orc_engine_process_line (const char *line, size_t len);
 const char *orc_engine_response (void);
 size_t orc_engine_response_len (void);
 
+/* Phase 4.2: rebuild the FIFO queue from the persisted run rows
+ * (a run without instance rows was never completed) and start the
+ * head when idle.  Called by orc_engine_init; exposed for tests.
+ * Returns the number of runs re-enqueued. */
+int orc_engine_recover (void);
+
 /* Unit tests only: the storage handle of the engine, to assert
  * the rows the run persisted (the mem backend). */
 struct orc_storage *orc_engine_storage (void);

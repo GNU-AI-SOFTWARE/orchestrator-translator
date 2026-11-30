@@ -336,6 +336,11 @@ mem_select (struct orc_storage *st, const char *table,
               if (strcmp (where_val, rid) != 0)
                 continue;
             }
+          /* phase 4.2: filter by kind (crash recovery reads the
+           * "cancelled" marks). */
+          if (where_col != NULL && strcmp (where_col, "kind") == 0
+              && strcmp (where_val, m->incidents[i].kind) != 0)
+            continue;
           {
             int w = snprintf (out + len, cap - len,
                               "%s{\"id\": %s, \"run_id\": %lld, "

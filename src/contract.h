@@ -52,6 +52,8 @@ enum orc_command
     ORC_CMD_SHARD,        /* {"command": "shard", "model": ..., "shards": N, */
     ORC_CMD_METRICS,      /* {"command": "metrics"} (phase E5, Prometheus-style) */
     ORC_CMD_AGENT,        /* {"command": "agent", "goal": ..., ...} (world agent) */
+    ORC_CMD_QUEUE,        /* {"command": "queue"} — list queued runs (4.2) */
+    ORC_CMD_CANCEL,       /* {"command": "cancel", "run_id": N} (4.2) */
                           /*  + descriptor keys} : the instances     */
                           /*  talk to each other for N rounds, the    */
                           /*  transcript is archived in /db           */
@@ -81,6 +83,10 @@ struct orc_descriptor
     int  n_input;
     double input[ORC_MAX_INPUT];
     char aggregate[16];                    /* "majority" | "mean" */
+    int  priority;                         /* phase 4.2: queue priority
+                                            * (-99..99, default 0, higher
+                                            * runs first, FIFO within a
+                                            * priority) */
     char raw[ORC_MAX_LINE];                /* verbatim JSON, persisted */
   };
 

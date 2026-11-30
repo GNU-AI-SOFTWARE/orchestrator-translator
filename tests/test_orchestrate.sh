@@ -118,6 +118,30 @@ printf '%s' "$L5" | grep -q '"id": 17, "node": 1' \
     || fail "instance ids must be spread over nodes (id 17 on node 1)"
 rm -rf "$WORK4"
 
+# --- 2c. Phase 4.2: queue/cancel contract ------------------------------
+OUT=$(run '{"command": "queue"}')
+printf '%s' "$OUT" | grep -q '{\"command\": \"queue\", \"len\": 0' \
+    || fail "a fresh session must answer an empty queue: $OUT"
+
+OUT=$(run '{"command": "cancel", "run_id": 42}')
+printf '%s' "$OUT" | grep -q '\"error\": \"not_found\"' \
+    || fail "cancelling an unknown run must answer not_found: $OUT"
+
+OUT=$(run '{"command": "cancel"}')
+printf '%s' "$OUT" | grep -q '{\"invalid\"' \
+    || fail "cancel without run_id must be invalid: $OUT"
+
+OUT=$(run '{"instances": 1, "topologies": ["2,4,1"], "input": [0.5], "aggregate": "mean", "priority": 100}')
+printf '%s' "$OUT" | grep -q '{\"invalid\": \"priority\"}' \
+    || fail "priority out of range must answer invalid priority: $OUT"
+
+OUT=$(printf '%s\n%s\n' \
+    '{"instances": 1, "topologies": ["2,4,1"], "input": [0.5], "aggregate": "mean", "priority": 3}' \
+    '{"command": "status"}' \
+    | "$BINARY" --instances "dir:$WORK" --storage mem 2>/dev/null)
+printf '%s' "$OUT" | sed -n '2p' | grep -q '\"queue_len\": 0' \
+    || fail "status must carry queue_len: $OUT"
+
 # --- 3. The instances received the contract's lines ----------------
 for i in 1 2 3; do
     grep -q '^2,4,1$' "$WORK/llm$i.in" \

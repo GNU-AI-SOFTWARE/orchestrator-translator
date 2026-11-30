@@ -56,8 +56,11 @@ static struct
      * run rows at submit time, started one by one as workers finish. */
     struct orc_descriptor queue[ORC_MAX_QUEUE];
     long long queue_ids[ORC_MAX_QUEUE];
+    int queue_prio[ORC_MAX_QUEUE];   /* phase 4.2: priority per queued run */
     int queue_len;
-    enum { RUN_IDLE = 0, RUN_RUNNING, RUN_DONE, RUN_FAILED } run_state;
+    long long cancel_run_id;          /* phase 4.2: 0 = no cancel requested */
+    enum { RUN_IDLE = 0, RUN_RUNNING, RUN_DONE, RUN_FAILED,
+           RUN_CANCELLED } run_state;
     struct orc_descriptor pending;  /* descriptor of the running run */
     pthread_mutex_t lock;
     int n_instances;
@@ -145,17 +148,19 @@ build_status_into (char *buf, size_t cap)
   if (!eng.has_run)
     {
       w = snprintf (buf, cap, "{\"run_id\": 0, \"state\": \"idle\","
-                   " \"nodes\": %d, \"instances\": []}",
-                   eng.io.nodes > 0 ? eng.io.nodes : 1);
+                   " \"nodes\": %d, \"queue_len\": %d, \"instances\": []}",
+                   eng.io.nodes > 0 ? eng.io.nodes : 1, eng.queue_len);
       return w > 0 && (size_t) w < cap ? (size_t) w : 0;
     }
 
   const char *state = eng.run_state == RUN_DONE ? "done"
-                      : eng.run_state == RUN_RUNNING ? "running" : "failed";
+                      : eng.run_state == RUN_RUNNING ? "running"
+                      : eng.run_state == RUN_CANCELLED ? "cancelled" : "failed";
 
   w = snprintf (buf, cap, "{\"run_id\": %lld, \"state\": \"%s\", \"nodes\": %d,"
-               " \"instances\": [",
-               eng.run_id, state, eng.io.nodes > 0 ? eng.io.nodes : 1);
+               " \"queue_len\": %d, \"instances\": [",
+               eng.run_id, state, eng.io.nodes > 0 ? eng.io.nodes : 1,
+               eng.queue_len);
   if (w < 0 || (size_t) w >= cap)
     return 0;
   n = (size_t) w;
@@ -247,7 +252,9 @@ build_result_into (char *buf, size_t cap)
                         " \"aggregate_strategy\": \"%s\","
                         " \"output\": \"\", \"confidence\": 0}",
                         eng.run_id,
-                        eng.run_state == RUN_RUNNING ? "running" : "failed",
+                        eng.run_state == RUN_RUNNING ? "running"
+                        : eng.run_state == RUN_CANCELLED ? "cancelled"
+                        : "failed",
                         eng.strategy);
         }
       else
@@ -275,6 +282,73 @@ build_result (void)
 /* ---------------------------------------------------------------------
  *  One run (asynchronous since phase 2)
  * ------------------------------------------------------------------- */
+
+static void *run_worker (void *arg);
+static void resolve_auto_topologies (struct orc_descriptor *desc);
+
+/* Phase 4.2 cancellation predicate, polled by the scheduler between
+ * instances: true when a cancel was requested for the live run. */
+static bool
+cancel_check (void *ctx)
+{
+  bool r;
+
+  (void) ctx;
+  pthread_mutex_lock (&eng.lock);
+  r = eng.cancel_run_id != 0 && eng.cancel_run_id == eng.run_id;
+  pthread_mutex_unlock (&eng.lock);
+  return r;
+}
+
+/* Pop the head of the queue and start it as the live run (its run
+ * row was persisted at submit time, so the id is reused).  Spawns
+ * the worker thread, with an inline fallback.  Phase 4.2: shared by
+ * the end-of-run drain and the crash recovery. */
+static void
+start_queued_head (void)
+{
+  static struct orc_descriptor next;   /* one worker at a time */
+  pthread_t ntid;
+  long long nid;
+
+  pthread_mutex_lock (&eng.lock);
+  if (eng.queue_len <= 0)
+    {
+      pthread_mutex_unlock (&eng.lock);
+      return;
+    }
+  nid = eng.queue_ids[0];
+  next = eng.queue[0];
+  memmove (eng.queue, eng.queue + 1,
+           (size_t) (eng.queue_len - 1) * sizeof eng.queue[0]);
+  memmove (eng.queue_ids, eng.queue_ids + 1,
+           (size_t) (eng.queue_len - 1) * sizeof eng.queue_ids[0]);
+  memmove (eng.queue_prio, eng.queue_prio + 1,
+           (size_t) (eng.queue_len - 1) * sizeof eng.queue_prio[0]);
+  eng.queue_len--;
+  resolve_auto_topologies (&next);
+  eng.pending = next;
+  eng.has_run = true;
+  eng.run_id = nid;
+  eng.run_state = RUN_RUNNING;
+  eng.cancel_run_id = 0;
+  eng.n_instances = next.instances;
+  eng.n_ok = 0;
+  strcpy (eng.strategy, next.aggregate);
+  for (int i = 0; i < next.instances && i < ORC_MAX_INSTANCES; i++)
+    {
+      strcpy (eng.inst[i].topology,
+              next.topologies[i % next.n_topologies]);
+      eng.inst[i].ok = false;
+      eng.inst[i].id = 0;
+      eng.inst[i].node = 0;
+    }
+  pthread_mutex_unlock (&eng.lock);
+  if (pthread_create (&ntid, NULL, run_worker, &eng.pending) == 0)
+    pthread_detach (ntid);
+  else
+    run_worker (&eng.pending);         /* inline fallback */
+}
 
 /* Worker thread of the current run: execute the descriptor over
  * the instances (the supervisor of the scheduler persists each
@@ -307,12 +381,34 @@ run_worker (void *arg)
   run_id = eng.run_id;
   pthread_mutex_unlock (&eng.lock);
 
-  if (orc_scheduler_run (&eng.io, eng.storage, &desc, run_id, &sched) < 0)
+  if (orc_scheduler_run (&eng.io, eng.storage, &desc, run_id, &sched,
+                         cancel_check, NULL) < 0)
     {
       pthread_mutex_lock (&eng.lock);
       eng.run_state = RUN_FAILED;
       build_result ();
       pthread_mutex_unlock (&eng.lock);
+      start_queued_head ();
+      return NULL;
+    }
+
+  if (sched.cancelled)
+    {
+      /* Phase 4.2: cooperative cancel won mid-run — journal it (the
+       * incidents table is the durable mark, /db has no update) and
+       * publish the cancelled state. */
+      struct orc_incident_row inc;
+
+      inc.run_id = run_id;
+      inc.instance_id = 0;
+      inc.kind = "cancelled";
+      orc_storage_write_incident (eng.storage, &inc, NULL);
+      pthread_mutex_lock (&eng.lock);
+      eng.run_state = RUN_CANCELLED;
+      eng.cancel_run_id = 0;
+      build_result ();
+      pthread_mutex_unlock (&eng.lock);
+      start_queued_head ();
       return NULL;
     }
 
@@ -354,46 +450,7 @@ run_worker (void *arg)
   /* Busy-queue drain: when this run finishes, start the next queued
    * descriptor (it was already persisted as a run row at submit
    * time, so a crash between queue and start loses nothing). */
-  {
-    static struct orc_descriptor next;   /* one worker at a time */
-    pthread_t ntid;
-
-    pthread_mutex_lock (&eng.lock);
-    if (eng.queue_len > 0)
-      {
-        long long nid = eng.queue_ids[0];
-
-        next = eng.queue[0];
-        memmove (eng.queue, eng.queue + 1,
-                 (size_t) (eng.queue_len - 1) * sizeof eng.queue[0]);
-        memmove (eng.queue_ids, eng.queue_ids + 1,
-                 (size_t) (eng.queue_len - 1) * sizeof eng.queue_ids[0]);
-        eng.queue_len--;
-        resolve_auto_topologies (&next);
-        eng.pending = next;
-        eng.has_run = true;
-        eng.run_id = nid;
-        eng.run_state = RUN_RUNNING;
-        eng.n_instances = next.instances;
-        eng.n_ok = 0;
-        strcpy (eng.strategy, next.aggregate);
-        for (int i = 0; i < next.instances && i < ORC_MAX_INSTANCES; i++)
-          {
-            strcpy (eng.inst[i].topology,
-                    next.topologies[i % next.n_topologies]);
-            eng.inst[i].ok = false;
-            eng.inst[i].id = 0;
-            eng.inst[i].node = 0;
-          }
-        pthread_mutex_unlock (&eng.lock);
-        if (pthread_create (&ntid, NULL, run_worker, &eng.pending) == 0)
-          pthread_detach (ntid);
-        else
-          run_worker (&eng.pending);     /* inline fallback */
-        return NULL;
-      }
-    pthread_mutex_unlock (&eng.lock);
-  }
+  start_queued_head ();
   return NULL;
 }
 
@@ -424,13 +481,30 @@ submit_run (const struct orc_descriptor *desc)
           qrow.aggregate_strategy = desc->aggregate;
           if (orc_storage_write_run (eng.storage, &qrow, &qid) == ORC_ST_OK)
             {
-              eng.queue[eng.queue_len] = *desc;
-              eng.queue_ids[eng.queue_len] = qid;
+              /* Phase 4.2: priorities — higher priority first,
+               * FIFO within a priority (stable insert after every
+               * entry with prio >= the new one). */
+              int pos = eng.queue_len;
+
+              while (pos > 0 && eng.queue_prio[pos - 1] < desc->priority)
+                pos--;
+              memmove (eng.queue + pos + 1, eng.queue + pos,
+                       (size_t) (eng.queue_len - pos)
+                         * sizeof eng.queue[0]);
+              memmove (eng.queue_ids + pos + 1, eng.queue_ids + pos,
+                       (size_t) (eng.queue_len - pos)
+                         * sizeof eng.queue_ids[0]);
+              memmove (eng.queue_prio + pos + 1, eng.queue_prio + pos,
+                       (size_t) (eng.queue_len - pos)
+                         * sizeof eng.queue_prio[0]);
+              eng.queue[pos] = *desc;
+              eng.queue_ids[pos] = qid;
+              eng.queue_prio[pos] = desc->priority;
               eng.queue_len++;
               w = snprintf (eng.slot, sizeof eng.slot,
                             "{\"run_id\": %lld, \"state\": \"queued\", "
-                            "\"position\": %d}",
-                            qid, eng.queue_len);
+                            "\"position\": %d, \"priority\": %d}",
+                            qid, pos + 1, desc->priority);
               eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
                                ? (size_t) w : 0;
               pthread_mutex_unlock (&eng.lock);
@@ -1426,7 +1500,7 @@ do_replay (long long run_id)
 
   memset (&sched, 0, sizeof sched);
   if (orc_scheduler_run (&eng.io, eng.storage, &req2.desc, new_id,
-                         &sched) < 0
+                         &sched, NULL, NULL) < 0
       || orc_aggregate (req2.desc.aggregate, &sched, &agg) < 0)
     {
       w = snprintf (eng.slot, sizeof eng.slot,
@@ -2224,7 +2298,7 @@ do_conversation (const struct orc_request *req)
         first_run = run_id;
 
       if (orc_scheduler_run (&eng.io, eng.storage, &desc, run_id,
-                             &sched) < 0
+                             &sched, NULL, NULL) < 0
           || orc_aggregate (desc.aggregate, &sched, &agg) < 0)
         {
           w = snprintf (eng.slot, sizeof eng.slot,
@@ -2335,6 +2409,416 @@ do_autolearn (const struct orc_request *req)
  *  Init and command processing
  * ------------------------------------------------------------------- */
 
+/* ---------------------------------------------------------------------
+ *  Phase 4.2 — FIFO queue with priorities, cancellation, crash
+ *  recovery.  The queue itself is bounded and in-memory; its
+ *  DURABLE form is the run row persisted at submit time (the
+ *  descriptor keeps the priority verbatim) plus the incidents
+ *  journal for cancellations (/db has insert/select only, never
+ *  update or delete).
+ * ------------------------------------------------------------------- */
+
+/* {"command": "queue"} — list the queued runs, head first. */
+static void
+do_queue (void)
+{
+  /* The caller holds eng.lock. */
+  size_t n = 0;
+  int w;
+
+  w = snprintf (eng.slot, sizeof eng.slot,
+                "{\"command\": \"queue\", \"len\": %d, \"entries\": [",
+                eng.queue_len);
+  if (w < 0 || (size_t) w >= sizeof eng.slot)
+    {
+      eng.slot_len = 0;
+      return;
+    }
+  n = (size_t) w;
+  for (int i = 0; i < eng.queue_len; i++)
+    {
+      w = snprintf (eng.slot + n, sizeof eng.slot - n,
+                    "%s{\"run_id\": %lld, \"position\": %d, "
+                    "\"priority\": %d, \"state\": \"queued\"}",
+                    i ? "," : "", eng.queue_ids[i], i + 1,
+                    eng.queue_prio[i]);
+      if (w < 0 || (size_t) w >= sizeof eng.slot - n)
+        {
+          eng.slot_len = 0;
+          return;
+        }
+      n += (size_t) w;
+    }
+  w = snprintf (eng.slot + n, sizeof eng.slot - n, "]}");
+  eng.slot_len = w > 0 && (size_t) w < (int) (sizeof eng.slot - n)
+                   ? n + (size_t) w : 0;
+}
+
+/* {"command": "cancel", "run_id": N} — cancel a queued run (removed
+ * from the queue, journaled as a "cancelled" incident) or request
+ * the cooperative cancellation of the live run (the scheduler polls
+ * cancel_check between instances). */
+static void
+do_cancel (long long run_id)
+{
+  int w;
+
+  pthread_mutex_lock (&eng.lock);
+  for (int i = 0; i < eng.queue_len; i++)
+    if (eng.queue_ids[i] == run_id)
+      {
+        struct orc_incident_row inc;
+
+        memmove (eng.queue + i, eng.queue + i + 1,
+                 (size_t) (eng.queue_len - i - 1) * sizeof eng.queue[0]);
+        memmove (eng.queue_ids + i, eng.queue_ids + i + 1,
+                 (size_t) (eng.queue_len - i - 1)
+                   * sizeof eng.queue_ids[0]);
+        memmove (eng.queue_prio + i, eng.queue_prio + i + 1,
+                 (size_t) (eng.queue_len - i - 1)
+                   * sizeof eng.queue_prio[0]);
+        eng.queue_len--;
+        /* Durable mark: the incidents journal (/db has no delete). */
+        inc.run_id = run_id;
+        inc.instance_id = 0;
+        inc.kind = "cancelled";
+        orc_storage_write_incident (eng.storage, &inc, NULL);
+        w = snprintf (eng.slot, sizeof eng.slot,
+                      "{\"command\": \"cancel\", \"run_id\": %lld, "
+                      "\"state\": \"cancelled\"}", run_id);
+        eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
+                         ? (size_t) w : 0;
+        pthread_mutex_unlock (&eng.lock);
+        return;
+      }
+  if (eng.has_run && eng.run_state == RUN_RUNNING && eng.run_id == run_id)
+    {
+      eng.cancel_run_id = run_id;
+      w = snprintf (eng.slot, sizeof eng.slot,
+                    "{\"command\": \"cancel\", \"run_id\": %lld, "
+                    "\"state\": \"cancel-requested\"}", run_id);
+      eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
+                       ? (size_t) w : 0;
+      pthread_mutex_unlock (&eng.lock);
+      return;
+    }
+  w = snprintf (eng.slot, sizeof eng.slot,
+                "{\"command\": \"cancel\", \"run_id\": %lld, "
+                "\"error\": \"%s\"}",
+                run_id, eng.has_run ? "not-cancellable" : "not_found");
+  eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
+  pthread_mutex_unlock (&eng.lock);
+}
+
+/* Extract a numeric field KEY from the row object the scanner stands
+ * on ('{'); advances the scanner past the object. */
+static bool
+row_num_field (struct scanner *sc, const char *key, long long *out)
+{
+  char keybuf[32];
+
+  if (next (sc) != '{')
+    return false;
+  skip_ws (sc);
+  if (peek (sc) == '}')
+    {
+      sc->pos++;
+      return false;
+    }
+  for (;;)
+    {
+      const char *k;
+      size_t klen = 0;
+      size_t v0, v1;
+
+      skip_ws (sc);
+      k = parse_string (sc, &klen);
+      if (k == NULL || klen >= sizeof keybuf)
+        return false;
+      memcpy (keybuf, k, klen);
+      keybuf[klen] = '\0';
+      skip_ws (sc);
+      if (next (sc) != ':')
+        return false;
+      skip_ws (sc);
+      if (skip_value (sc, &v0, &v1) < 0)
+        return false;
+      if (strcmp (keybuf, key) == 0)
+        {
+          char numbuf[24];
+
+          if (v1 - v0 >= sizeof numbuf)
+            return false;
+          memcpy (numbuf, sc->s + v0, v1 - v0);
+          numbuf[v1 - v0] = '\0';
+          *out = atoll (numbuf);
+        }
+      skip_ws (sc);
+      {
+        int c = next (sc);
+
+        if (c == ',')
+          continue;
+        if (c == '}')
+          return true;
+        return false;
+      }
+    }
+}
+
+/* Extract the raw JSON value of KEY from the row object the scanner
+ * stands on; advances past the object. */
+static bool
+row_raw_field (struct scanner *sc, const char *key, char *out, size_t cap)
+{
+  char keybuf[32];
+
+  if (next (sc) != '{')
+    return false;
+  skip_ws (sc);
+  if (peek (sc) == '}')
+    {
+      sc->pos++;
+      return false;
+    }
+  for (;;)
+    {
+      const char *k;
+      size_t klen = 0;
+      size_t v0, v1;
+
+      skip_ws (sc);
+      k = parse_string (sc, &klen);
+      if (k == NULL || klen >= sizeof keybuf)
+        return false;
+      memcpy (keybuf, k, klen);
+      keybuf[klen] = '\0';
+      skip_ws (sc);
+      if (next (sc) != ':')
+        return false;
+      skip_ws (sc);
+      if (skip_value (sc, &v0, &v1) < 0)
+        return false;
+      if (strcmp (keybuf, key) == 0)
+        {
+          const char *raw = copy_raw (sc, v0, v1);
+
+          if (raw == NULL)
+            return false;
+          if (strlen (raw) >= cap)
+            return false;
+          strcpy (out, raw);
+        }
+      skip_ws (sc);
+      {
+        int c = next (sc);
+
+        if (c == ',')
+          continue;
+        if (c == '}')
+          return true;
+        return false;
+      }
+    }
+}
+
+/* Extract the string value of KEY from the row object the scanner
+ * stands on; advances past the object. */
+static bool
+row_str_field (struct scanner *sc, const char *key, char *out, size_t cap)
+{
+  char keybuf[32];
+
+  if (next (sc) != '{')
+    return false;
+  skip_ws (sc);
+  if (peek (sc) == '}')
+    {
+      sc->pos++;
+      return false;
+    }
+  for (;;)
+    {
+      const char *k;
+      size_t klen = 0;
+      size_t v0, v1;
+
+      skip_ws (sc);
+      k = parse_string (sc, &klen);
+      if (k == NULL || klen >= sizeof keybuf)
+        return false;
+      memcpy (keybuf, k, klen);
+      keybuf[klen] = '\0';
+      skip_ws (sc);
+      if (next (sc) != ':')
+        return false;
+      skip_ws (sc);
+      if (skip_value (sc, &v0, &v1) < 0)
+        return false;
+      if (strcmp (keybuf, key) == 0)
+        {
+          /* the value span [v0,v1) is the quoted string: strip the
+           * quotes from the raw copy */
+          const char *raw = copy_raw (sc, v0, v1);
+          size_t rl;
+
+          if (raw == NULL || raw[0] != '"')
+            return false;
+          rl = strlen (raw);
+          if (rl < 2 || raw[rl - 1] != '"')
+            return false;
+          rl -= 2;
+          if (rl >= cap)
+            return false;
+          memcpy (out, raw + 1, rl);
+          out[rl] = '\0';
+        }
+      skip_ws (sc);
+      {
+        int c = next (sc);
+
+        if (c == ',')
+          continue;
+        if (c == '}')
+          return true;
+        return false;
+      }
+    }
+}
+
+/* Phase 4.2 — crash recovery, run once at engine init: rebuild the
+ * queue from /db.  A run row WITHOUT any run_instances row was
+ * submitted but never completed (instance rows are persisted only
+ * when the run finishes), so it is re-enqueued under its persisted
+ * id — with the priority kept verbatim in the descriptor — and
+ * started when nothing is live.  Runs cancelled before the crash
+ * (incidents kind "cancelled") are skipped.  Returns the number of
+ * runs re-enqueued. */
+int
+orc_engine_recover (void)
+{
+  static char rows[192 * 1024];
+  static char inst_rows[8 * 1024];
+  static char canc_rows[8 * 1024];
+  static char scratch[ORC_SCRATCH];
+  static struct orc_request req;      /* 72 KiB: off the stack */
+  long count = 0;
+  enum orc_storage_status st;
+  int recovered = 0;
+
+  if (!eng.valid || eng.storage == NULL)
+    return 0;
+
+  st = orc_storage_select (eng.storage, "runs", NULL, NULL, 128,
+                           rows, sizeof rows, &count);
+  if (st != ORC_ST_OK)
+    return 0;                         /* empty or transport: nothing */
+
+  {
+    struct scanner sc;
+
+    scan_init (&sc, rows, strlen (rows), scratch, sizeof scratch);
+    while (sc.pos < sc.len)
+      {
+        long long rid = 0;
+        char raw[ORC_MAX_LINE];
+
+        skip_ws (&sc);
+        if (peek (&sc) == ',')
+          {
+            sc.pos++;
+            continue;
+          }
+        char idbuf[24];
+        long c2 = 0;
+        bool is_cancelled = false;
+        int pos;
+
+        skip_ws (&sc);
+        if (peek (&sc) != '{')
+          break;
+        /* one pass: id + descriptor of the same row */
+        {
+          struct scanner sc2 = sc;
+
+          if (!row_num_field (&sc2, "id", &rid))
+            break;
+          sc2 = sc;
+          if (!row_raw_field (&sc2, "descriptor", raw, sizeof raw))
+            break;
+          sc = sc2;
+        }
+        /* Durable cancellation mark: an incidents row of this run
+         * with kind "cancelled" (the /db where-whitelist has no
+         * "kind" column, so the kind is filtered client-side). */
+        snprintf (idbuf, sizeof idbuf, "%lld", rid);
+        st = orc_storage_select (eng.storage, "incidents", "run_id",
+                                 idbuf, 16, canc_rows, sizeof canc_rows,
+                                 &c2);
+        if (st == ORC_ST_OK)
+          {
+            struct scanner sc2;
+
+            scan_init (&sc2, canc_rows, strlen (canc_rows), scratch,
+                       sizeof scratch);
+            while (sc2.pos < sc2.len)
+              {
+                char kind[16] = "";
+
+                skip_ws (&sc2);
+                if (peek (&sc2) == ',')
+                  {
+                    sc2.pos++;
+                    continue;
+                  }
+                if (peek (&sc2) != '{')
+                  break;
+                if (!row_str_field (&sc2, "kind", kind, sizeof kind))
+                  break;
+                if (strcmp (kind, "cancelled") == 0)
+                  is_cancelled = true;
+              }
+          }
+        if (is_cancelled)
+          continue;
+        /* Completed runs own run_instances rows; a run without any
+         * was interrupted (crash mid-run or still queued). */
+        st = orc_storage_select (eng.storage, "run_instances", "run_id",
+                                 idbuf, 1, inst_rows, sizeof inst_rows,
+                                 &c2);
+        if (st == ORC_ST_OK && c2 > 0)
+          continue;                   /* done before the crash */
+        orc_parse (raw, strlen (raw), scratch, sizeof scratch, &req);
+        if (req.command == ORC_CMD_RUN
+            && eng.queue_len < ORC_MAX_QUEUE)
+          {
+            pos = eng.queue_len;
+            while (pos > 0 && eng.queue_prio[pos - 1] < req.desc.priority)
+              pos--;
+            memmove (eng.queue + pos + 1, eng.queue + pos,
+                     (size_t) (eng.queue_len - pos)
+                       * sizeof eng.queue[0]);
+            memmove (eng.queue_ids + pos + 1, eng.queue_ids + pos,
+                     (size_t) (eng.queue_len - pos)
+                       * sizeof eng.queue_ids[0]);
+            memmove (eng.queue_prio + pos + 1, eng.queue_prio + pos,
+                     (size_t) (eng.queue_len - pos)
+                       * sizeof eng.queue_prio[0]);
+            eng.queue[pos] = req.desc;
+            eng.queue_ids[pos] = rid;
+            eng.queue_prio[pos] = req.desc.priority;
+            eng.queue_len++;
+            recovered++;
+          }
+      }
+  }
+
+  if (recovered > 0
+      && !(eng.has_run && eng.run_state == RUN_RUNNING))
+    start_queued_head ();
+  return recovered;
+}
+
 int
 orc_engine_init (const struct orc_config *cfg)
 {
@@ -2354,10 +2838,16 @@ orc_engine_init (const struct orc_config *cfg)
   eng.valid = true;
   eng.has_run = false;
   eng.run_state = RUN_IDLE;
+  eng.queue_len = 0;
+  eng.cancel_run_id = 0;
   eng.autolearn = false;
   eng.autolearn_threshold = 0.8;
   eng.autolearn_count = 0;
   pthread_mutex_init (&eng.lock, NULL);
+
+  /* Phase 4.2: resume after a crash — re-enqueue the runs /db says
+   * were submitted but never completed, then start the head. */
+  orc_engine_recover ();
 
   build_status ();                           /* the idle slot */
   return 0;
@@ -2473,6 +2963,17 @@ orc_engine_process_line (const char *line, size_t len)
       /* Runs synchronously like replay; the per-round runs are
        * persisted as they happen. */
       do_conversation (&req);
+      return 0;
+
+    case ORC_CMD_QUEUE:
+      pthread_mutex_lock (&eng.lock);
+      do_queue ();
+      pthread_mutex_unlock (&eng.lock);
+      return 0;
+
+    case ORC_CMD_CANCEL:
+      /* do_cancel takes the lock itself. */
+      do_cancel (req.run_id);
       return 0;
 
     case ORC_CMD_AGENT:

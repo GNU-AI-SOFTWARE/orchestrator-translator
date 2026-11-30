@@ -20,6 +20,21 @@ par un bump de `version`.
 
 ### Ajouté (post-0.1.2)
 
+- **Phase 4.2 — file FIFO persistée, priorités, annulation, reprise
+  après crash** : `"priority": N` optionnel dans le descripteur
+  (-99..99, défaut 0 ; priorité haute d'abord, FIFO dans une même
+  priorité).  Nouvelles commandes `{"command": "queue"}` (liste des
+  runs en attente) et `{"command": "cancel", "run_id": N}` (file :
+  retiré + journalisé `incidents.kind="cancelled"` ; run live :
+  annulation coopérative sondée entre instances par le scheduler,
+  état final `"cancelled"`).  Le statut gagne `"queue_len"`.  À
+  l'init, `orc_engine_recover()` reconstruit la file depuis `/db` :
+  toute ligne `runs` sans ligne `run_instances` (soumis mais jamais
+  terminé = crash mid-run) est re-enregistrée sous son id persisté et
+  rejouée ; les runs annulés sont ignorés.  Tests : `test_engine.c`
+  (98 checks), `test_orchestrate.sh` (contrat), e2e VM
+  `test_queue_e2e.sh` (kill mid-run -> run rejoué, aucun trou).
+
 - **Phase 4.1 — placement multi-nœuds** : options `--nodes N` / `--fleet M`
   (défaut 1 / 64), `orc_instio_set_nodes` / `orc_instio_set_fleet` /
   `orc_instio_per_node` / `orc_inst_node_of`.  Le scheduler place

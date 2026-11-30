@@ -26,12 +26,15 @@ struct orc_inst_out
     int n_out;
     int id;                          /* phase 4.1: global instance id used */
     int node;                        /* phase 4.1: node owning that id */
+    bool cancelled;                  /* phase 4.2: run cancelled before this
+                                      * instance was attempted */
   };
 
 struct orc_sched_result
   {
     int n;                           /* instances attempted */
     int n_ok;                        /* instances with an output */
+    bool cancelled;                  /* phase 4.2: cancel_cb fired mid-run */
     struct orc_inst_out inst[ORC_MAX_INSTANCES];
   };
 
@@ -40,12 +43,18 @@ struct orc_sched_result
  * first execution).  RUN_ID must already be attributed by the
  * storage layer (the engine writes the run row first).
  *
+ * Phase 4.2 (cancellation): CANCEL_CB, when not NULL, is polled
+ * before each instance; when it returns true the remaining
+ * instances are marked cancelled and the run stops early with
+ * res->cancelled set.  NULL disables cancellation (replay path).
+ *
  * Returns 0, or -1 with errno == EIO when the transport layer
  * failed (an instance node unreachable, or /db unreachable) —
  * only the transport fails as a POSIX error (SPEC.md section 7). */
 int orc_scheduler_run (struct orc_instio *io, struct orc_storage *st,
                         const struct orc_descriptor *desc,
                         long long run_id,
-                        struct orc_sched_result *res);
+                        struct orc_sched_result *res,
+                        bool (*cancel_cb) (void *ctx), void *ctx);
 
 #endif /* ORC_SCHEDULER_H */

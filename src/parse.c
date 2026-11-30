@@ -140,6 +140,10 @@ orc_parse (const char *line, size_t len,
             req->command = ORC_CMD_METRICS;
           else if (strcmp (c, "agent") == 0)
             req->command = ORC_CMD_AGENT;
+          else if (strcmp (c, "queue") == 0)
+            req->command = ORC_CMD_QUEUE;
+          else if (strcmp (c, "cancel") == 0)
+            req->command = ORC_CMD_CANCEL;
           else
             {
               req->invalid = ORC_INVALID_VALUE;
@@ -459,7 +463,8 @@ orc_parse (const char *line, size_t len,
       else if (strcmp (keybuf, "instances") == 0
                || strcmp (keybuf, "topologies") == 0
                || strcmp (keybuf, "input") == 0
-               || strcmp (keybuf, "aggregate") == 0)
+               || strcmp (keybuf, "aggregate") == 0
+               || strcmp (keybuf, "priority") == 0)
         {
           /* A bare descriptor: rewind onto the key and parse the
            * whole object as the descriptor.  Mixed with an
@@ -552,7 +557,8 @@ orc_parse (const char *line, size_t len,
             }
           req->command = ORC_CMD_FETCH;     /* no run: plain fetch */
         }
-      if (req->command == ORC_CMD_REPLAY && req->run_id <= 0)
+      if ((req->command == ORC_CMD_REPLAY || req->command == ORC_CMD_CANCEL)
+          && req->run_id <= 0)
         {
           req->command = ORC_CMD_INVALID;
           req->invalid = ORC_INVALID_FIELD;

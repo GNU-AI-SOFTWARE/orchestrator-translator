@@ -271,6 +271,60 @@ parse_descriptor (struct scanner *sc, struct orc_request *req)
             }
           have_input = true;
         }
+      else if (strcmp (keybuf, "priority") == 0)
+        {
+          /* Phase 4.2: optional queue priority, a pure integer in
+           * [-99, 99]; higher priority runs first, FIFO within a
+           * priority.  Absent means 0 (memset default). */
+          size_t s0, e0;
+          long v = 0;
+          bool negative = false;
+
+          if (skip_value (sc, &s0, &e0) < 0)
+            {
+              req->invalid = ORC_INVALID_JSON;
+              return -1;
+            }
+          if (e0 - s0 < 1 || e0 - s0 > 3)
+            {
+              req->invalid = ORC_INVALID_TYPE;
+              set_detail (req, "priority");
+              return -1;
+            }
+          {
+            const char *p = sc->s + s0;
+            size_t n = e0 - s0;
+
+            if (*p == '-')
+              {
+                negative = true;
+                p++;
+                n--;
+              }
+            if (n == 0)
+              {
+                req->invalid = ORC_INVALID_TYPE;
+                set_detail (req, "priority");
+                return -1;
+              }
+            for (size_t i = 0; i < n; i++)
+              if (p[i] < '0' || p[i] > '9')
+                {
+                  req->invalid = ORC_INVALID_TYPE;
+                  set_detail (req, "priority");
+                  return -1;
+                }
+            for (size_t i = 0; i < n; i++)
+              v = v * 10 + (p[i] - '0');
+          }
+          d->priority = (int) (negative ? -v : v);
+          if (d->priority < -99 || d->priority > 99)
+            {
+              req->invalid = ORC_INVALID_VALUE;
+              set_detail (req, "priority");
+              return -1;
+            }
+        }
       else if (strcmp (keybuf, "aggregate") == 0)
         {
           const char *a;

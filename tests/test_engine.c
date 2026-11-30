@@ -336,6 +336,212 @@ main (void)
     CHECK (mem->n_runs >= 3);           /* one run row per round */
   }
 
+  /* 18. Phase 4.2: FIFO queue with priorities.  A long run holds the
+   * engine busy; the next submissions are queued, ordered by
+   * priority (higher first, FIFO within a priority). */
+  {
+    long long live_id = 0, id9 = 0, id1 = 0, id5 = 0, id0 = 0;
+    const char *r;
+
+    process ("{\"instances\": 64, \"topologies\": [\"2,4,1\"],"
+             " \"input\": [0.5, 0.3], \"aggregate\": \"mean\"}");
+    CHECK_STR (orc_engine_response (), "\"state\": \"submitted\"");
+    r = strstr (orc_engine_response (), "\"run_id\": ");
+    CHECK (r != NULL);
+    if (r != NULL)
+      live_id = atoll (r + 10);
+
+    process ("{\"instances\": 2, \"topologies\": [\"2,4,1\"],"
+             " \"input\": [0.1, 0.1], \"aggregate\": \"mean\", \"priority\": 9}");
+    CHECK_STR (orc_engine_response (), "\"state\": \"queued\"");
+    CHECK_STR (orc_engine_response (), "\"position\": 1");
+    CHECK_STR (orc_engine_response (), "\"priority\": 9");
+    r = strstr (orc_engine_response (), "\"run_id\": ");
+    if (r != NULL)
+      id9 = atoll (r + 10);
+    process ("{\"instances\": 2, \"topologies\": [\"2,4,1\"],"
+             " \"input\": [0.2, 0.2], \"aggregate\": \"mean\", \"priority\": 1}");
+    CHECK_STR (orc_engine_response (), "\"position\": 2");
+    r = strstr (orc_engine_response (), "\"run_id\": ");
+    if (r != NULL)
+      id1 = atoll (r + 10);
+    process ("{\"instances\": 2, \"topologies\": [\"2,4,1\"],"
+             " \"input\": [0.3, 0.3], \"aggregate\": \"mean\", \"priority\": 5}");
+    CHECK_STR (orc_engine_response (), "\"position\": 2");
+    r = strstr (orc_engine_response (), "\"run_id\": ");
+    if (r != NULL)
+      id5 = atoll (r + 10);
+    process ("{\"instances\": 2, \"topologies\": [\"2,4,1\"],"
+             " \"input\": [0.4, 0.4], \"aggregate\": \"mean\"}");
+    CHECK_STR (orc_engine_response (), "\"position\": 4");
+    r = strstr (orc_engine_response (), "\"run_id\": ");
+    if (r != NULL)
+      id0 = atoll (r + 10);
+
+    /* queue: prio 9, then 5, then 1, then 0 (FIFO within a priority) */
+    process ("{\"command\": \"queue\"}");
+    r = orc_engine_response ();
+    {
+      char w9[32], w5[32], w1[32], w0[32];
+      const char *p9, *p5, *p1, *p0;
+
+      snprintf (w9, sizeof w9, "\"run_id\": %lld", id9);
+      snprintf (w5, sizeof w5, "\"run_id\": %lld", id5);
+      snprintf (w1, sizeof w1, "\"run_id\": %lld", id1);
+      snprintf (w0, sizeof w0, "\"run_id\": %lld", id0);
+      p9 = strstr (r, w9);
+      p5 = strstr (r, w5);
+      p1 = strstr (r, w1);
+      p0 = strstr (r, w0);
+      CHECK_STR (r, "\"len\": 4");
+      CHECK (p9 != NULL && p5 != NULL && p1 != NULL && p0 != NULL);
+      CHECK (p9 < p5 && p5 < p1 && p1 < p0);  /* priority order */
+    }
+
+    /* 19. Phase 4.2: cancel a QUEUED run — it leaves the queue and is
+     * journaled as a "cancelled" incident (durable mark). */
+    {
+      const struct orc_mem_state *mem0 =
+        orc_storage_mem_state (orc_engine_storage ());
+      int inc0 = mem0->n_incidents;
+      char cmd[96];
+
+      snprintf (cmd, sizeof cmd,
+                "{\"command\": \"cancel\", \"run_id\": %lld}", id1);
+      process (cmd);
+      CHECK_STR (orc_engine_response (), "\"state\": \"cancelled\"");
+      process ("{\"command\": \"queue\"}");
+      CHECK_STR (orc_engine_response (), "\"len\": 3");
+      {
+        char gone[32];
+
+        snprintf (gone, sizeof gone, "\"run_id\": %lld", id1);
+        CHECK (strstr (orc_engine_response (), gone) == NULL);
+      }
+      {
+        const struct orc_mem_state *mem =
+          orc_storage_mem_state (orc_engine_storage ());
+
+        CHECK (mem->n_incidents == inc0 + 1);
+        CHECK_STR (mem->incidents[mem->n_incidents - 1].kind, "cancelled");
+        CHECK (mem->incidents[mem->n_incidents - 1].run_id == id1);
+      }
+      /* an unknown id is a readable error, not a crash */
+      process ("{\"command\": \"cancel\", \"run_id\": 999999}");
+      CHECK_STR (orc_engine_response (), "\"error\"");
+    }
+
+    /* 20. Phase 4.2: cancel the LIVE run — cooperative, the scheduler
+     * polls between instances; the run ends "cancelled" and the queue
+     * drains in priority order (9 before 5 before 0). */
+    {
+      char cmd[96], want[32];
+      int tries;
+
+      snprintf (cmd, sizeof cmd,
+                "{\"command\": \"cancel\", \"run_id\": %lld}", live_id);
+      process (cmd);
+      CHECK_STR (orc_engine_response (), "\"state\": \"cancel-requested\"");
+
+      /* the queue now drains: 9, then 5, then 0 — poll until the
+       * last one (id0) is done */
+      snprintf (want, sizeof want, "\"run_id\": %lld", id0);
+      for (tries = 0; tries < 1000; tries++)
+        {
+          process ("{\"command\": \"status\"}");
+          if (strstr (orc_engine_response (), want) != NULL
+              && strstr (orc_engine_response (), "\"state\": \"done\""))
+            break;
+          usleep (10000);
+        }
+      CHECK_STR (orc_engine_response (), want);
+      CHECK_STR (orc_engine_response (), "\"state\": \"done\"");
+      process ("{\"command\": \"queue\"}");
+      CHECK_STR (orc_engine_response (), "\"len\": 0");
+      /* the live run was really cancelled: journaled incident */
+      {
+        const struct orc_mem_state *mem =
+          orc_storage_mem_state (orc_engine_storage ());
+        int saw = 0;
+
+        for (int i = 0; i < mem->n_incidents; i++)
+          if (mem->incidents[i].run_id == live_id
+              && strcmp (mem->incidents[i].kind, "cancelled") == 0)
+            saw = 1;
+        CHECK (saw);
+      }
+    }
+  }
+
+  /* 21. Phase 4.2: crash recovery.  A run row WITHOUT instance rows
+   * was submitted but never completed: orc_engine_recover re-enqueues
+   * it (and only it — completed and cancelled runs are skipped). */
+  {
+    struct orc_run_row rrow;
+    struct orc_inst_row irow;
+    struct orc_incident_row inc;
+    long long done_id = 0, pend_id = 0, canc_id = 0;
+    long long iid = 0, cid = 0;
+    int recovered;
+
+    /* completed run: run row + one instance row */
+    rrow.descriptor = "{\"instances\": 1, \"topologies\": [\"2,4,1\"],"
+                      " \"input\": [0.1], \"aggregate\": \"mean\"}";
+    rrow.aggregate_strategy = "mean";
+    CHECK (orc_storage_write_run (orc_engine_storage (), &rrow,
+                                  &done_id) == ORC_ST_OK);
+    irow.run_id = done_id;
+    irow.topology = "2,4,1";
+    irow.input = "[0.1]";
+    irow.output = "[0.9,0.8]";
+    irow.status = "ok";
+    irow.has_score = false;
+    irow.score = 0;
+    CHECK (orc_storage_write_instance (orc_engine_storage (), &irow,
+                                       &iid) == ORC_ST_OK);
+    /* interrupted run: run row, no instance rows */
+    rrow.descriptor = "{\"instances\": 2, \"topologies\": [\"2,4,1\"],"
+                      " \"input\": [0.2], \"aggregate\": \"mean\", \"priority\": 7}";
+    CHECK (orc_storage_write_run (orc_engine_storage (), &rrow,
+                                  &pend_id) == ORC_ST_OK);
+    /* cancelled run: run row + a "cancelled" incident */
+    rrow.descriptor = "{\"instances\": 1, \"topologies\": [\"2,4,1\"],"
+                      " \"input\": [0.3], \"aggregate\": \"mean\"}";
+    CHECK (orc_storage_write_run (orc_engine_storage (), &rrow,
+                                  &canc_id) == ORC_ST_OK);
+    inc.run_id = canc_id;
+    inc.instance_id = 0;
+    inc.kind = "cancelled";
+    CHECK (orc_storage_write_incident (orc_engine_storage (), &inc,
+                                       &cid) == ORC_ST_OK);
+
+    recovered = orc_engine_recover ();
+    CHECK (recovered == 1);            /* only the interrupted run */
+
+    /* it was started immediately (nothing was live): poll until
+     * the recovered run finishes — it is REJOUÉ under its own id */
+    {
+      int tries;
+      char want[32];
+
+      snprintf (want, sizeof want, "\"run_id\": %lld", pend_id);
+      for (tries = 0; tries < 500; tries++)
+        {
+          process ("{\"command\": \"status\"}");
+          if (strstr (orc_engine_response (), want) != NULL
+              && strstr (orc_engine_response (), "\"state\": \"done\""))
+            break;
+          usleep (10000);
+        }
+      CHECK_STR (orc_engine_response (), want);
+      CHECK_STR (orc_engine_response (), "\"state\": \"done\"");
+      /* aucun trou: the completed and cancelled rows were not
+       * re-executed */
+      process ("{\"command\": \"queue\"}");
+      CHECK_STR (orc_engine_response (), "\"len\": 0");
+    }
+  }
+
   orc_engine_shutdown ();
   /* Leave the tree exactly as we found it (distcheck checks). */
   for (int i = 1; i <= 4; i++)

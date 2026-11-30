@@ -57,7 +57,8 @@ try_instance (struct orc_instio *io, int id, const char *topology,
 int
 orc_scheduler_run (struct orc_instio *io, struct orc_storage *st,
                    const struct orc_descriptor *desc,
-                   long long run_id, struct orc_sched_result *res)
+                   long long run_id, struct orc_sched_result *res,
+                   bool (*cancel_cb) (void *ctx), void *ctx)
 {
   char input_line[ORC_MAX_INPUT * 16 + 2];
   char text[ORC_INST_TEXT_MAX];
@@ -96,6 +97,22 @@ orc_scheduler_run (struct orc_instio *io, struct orc_storage *st,
       const char *incident_kind = NULL;
       int node = i % nodes;
       int id = node * per_node + i / nodes + 1;
+
+      /* Phase 4.2: cooperative cancellation, polled between
+       * instances (never mid-instance: a mounted translator must
+       * finish the command it was given). */
+      if (cancel_cb != NULL && cancel_cb (ctx))
+        {
+          res->cancelled = true;
+          for (int j = i; j < desc->instances; j++)
+            {
+              res->inst[j].cancelled = true;
+              res->inst[j].ok = false;
+              strcpy (res->inst[j].topology,
+                      desc->topologies[j % desc->n_topologies]);
+            }
+          break;
+        }
 
       strcpy (o->topology, topology);
       o->id = id;
