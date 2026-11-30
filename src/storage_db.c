@@ -518,10 +518,35 @@ orc_db_select (struct orc_db *db, const char *table,
     {
       bool is_num = where_val[0] >= '0' && where_val[0] <= '9';
 
-      w = snprintf (line + n, sizeof line - n,
-                    ", \"where\": {\"%s\": %s%s%s}",
-                    where_col, is_num ? "" : "\"", where_val,
-                    is_num ? "" : "\"");
+      /* where_col/where_val are data, never syntax: the column goes
+         through the same JSON string escaper as the values, and a
+         non-numeric value is emitted as an escaped JSON string — a
+         quote in where_val can no longer break out of the instruction. */
+      w = snprintf (line + n, sizeof line - n, ", \"where\": {");
+      if (w < 0 || (size_t) w >= sizeof line - n)
+        goto out;
+      n += (size_t) w;
+      n = put_json_str (line, n, sizeof line, where_col);
+      if (n == 0)
+        goto out;
+      w = snprintf (line + n, sizeof line - n, ": ");
+      if (w < 0 || (size_t) w >= sizeof line - n)
+        goto out;
+      n += (size_t) w;
+      if (is_num)
+        {
+          w = snprintf (line + n, sizeof line - n, "%s", where_val);
+          if (w < 0 || (size_t) w >= sizeof line - n)
+            goto out;
+          n += (size_t) w;
+        }
+      else
+        {
+          n = put_json_str (line, n, sizeof line, where_val);
+          if (n == 0)
+            goto out;
+        }
+      w = snprintf (line + n, sizeof line - n, "}");
       if (w < 0 || (size_t) w >= sizeof line - n)
         goto out;
       n += (size_t) w;
