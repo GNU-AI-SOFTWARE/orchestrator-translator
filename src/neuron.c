@@ -109,3 +109,71 @@ orc_neuron_parse_outputs (const char *text, size_t text_len,
 
   return highest >= 0 ? highest + 1 : -1;
 }
+
+/* %.9g round-trips a float32 exactly through the text RPC. */
+size_t
+orc_neuron_input_line9 (const double *v, int n, char *buf, size_t cap)
+{
+  size_t len = 0;
+
+  for (int i = 0; i < n; i++)
+    {
+      int w = snprintf (buf + len, cap > len ? cap - len : 0,
+                        i > 0 ? ",%.9g" : "%.9g", v[i]);
+
+      if (w < 0 || (size_t) w >= (cap > len ? cap - len : 0))
+        return 0;
+      len += (size_t) w;
+    }
+  return len;
+}
+
+static const char *
+find_line (const char *text, size_t text_len, const char *prefix)
+{
+  size_t plen = strlen (prefix);
+  size_t i = 0;
+
+  while (i < text_len)
+    {
+      const char *nl = memchr (text + i, '\n', text_len - i);
+      size_t line_len = nl != NULL ? (size_t) (nl - (text + i))
+                                   : text_len - i;
+      if (line_len >= plen && !memcmp (text + i, prefix, plen))
+        return text + i + plen;
+      i += line_len + 1;
+    }
+  return NULL;
+}
+
+int
+orc_llm_parse_hidden (const char *text, size_t text_len,
+                      double *out, int max)
+{
+  const char *p = find_line (text, text_len, "LLM hidden (last):");
+  int n = 0;
+
+  if (p == NULL)
+    return 0;
+  while (n < max)
+    {
+      char *end;
+      double v = strtod (p, &end);
+
+      if (end == p)
+        break;
+      out[n++] = v;
+      p = end;
+    }
+  return n;
+}
+
+long
+orc_llm_parse_next (const char *text, size_t text_len)
+{
+  const char *p = find_line (text, text_len, "LLM next: ");
+
+  if (p == NULL)
+    return -1;
+  return strtol (p, NULL, 10);
+}

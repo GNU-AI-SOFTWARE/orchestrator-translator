@@ -32,4 +32,16 @@ size_t orc_neuron_input_line (const double *v, int n,
 int orc_neuron_parse_outputs (const char *text, size_t text_len,
                               double *out, int max);
 
+/* Phase 1.5 (.llm pipeline shards): the hidden vector must round-trip
+ * float32 exactly, so these lines use %.9g, not %.6g. */
+size_t orc_neuron_input_line9 (const double *v, int n, char *buf,
+                               size_t cap);
+
+/* Parse "LLM hidden (last): v0 v1 ..." -> number of values written. */
+int orc_llm_parse_hidden (const char *text, size_t text_len,
+                          double *out, int max);
+
+/* Parse "LLM next: N" -> the token id, or -1 when absent. */
+long orc_llm_parse_next (const char *text, size_t text_len);
+
 #endif /* ORC_NEURON_H */

@@ -1661,6 +1661,232 @@ do_metrics (void)
   eng.slot_len = off;
 }
 
+/* do_shard_llm — phase 1.5: pipeline-parallel decode of a .llm model
+ * over the /llm fleet.  Each shard loads the same model but runs only
+ * its block range ("llm slice A:B"); the D=32 hidden vector is passed
+ * shard to shard through the text RPC at %.9g (float32-exact), each
+ * shard keeps its own KV-cache, and the last shard applies the head
+ * and samples the next token ("llm sample").  With argmax (temp 0)
+ * the sharded decode is bit-identical to a local full decode. */
+#define ORC_LLM_BLOCKS 2u
+#define ORC_LLM_D      32u
+#define ORC_LLM_VOCAB  8192u
+#define ORC_LLM_BOS    256u
+#define ORC_LLM_EOS    257u
+#define ORC_LLM_MAX_NEW 64u
+
+static void
+do_shard_llm (const struct orc_request *req)
+{
+  static char text[ORC_INST_TEXT_MAX];
+  long long nshards;
+  int ids[ORC_LLM_MAX_NEW + ORC_MAX_INPUT];
+  int n_ids = 0;
+  double hidden[ORC_LLM_D];
+  int n_hidden = 0;
+  char cmd[ORC_LLM_D * 14 + 64];
+  char line[ORC_LLM_D * 14 + 8];
+  long len;
+  int w;
+  size_t off;
+
+  if (!req->has_model)
+    {
+      slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                       ORC_INVALID_FIELD, "shard"));
+      return;
+    }
+
+  nshards = req->shards;
+  if (nshards < 1)
+    nshards = 1;
+  if (nshards > (long long) ORC_LLM_BLOCKS)
+    nshards = ORC_LLM_BLOCKS;
+  if (nshards > ORC_MAX_INSTANCES)
+    nshards = ORC_MAX_INSTANCES;
+
+  /* prompt: the run descriptor's input vector holds token ids */
+  if (req->desc.n_input > 0)
+    {
+      for (int i = 0; i < req->desc.n_input && n_ids < ORC_MAX_INPUT; i++)
+        {
+          long t = (long) req->desc.input[i];
+
+          if (t < 0)
+            t = 0;
+          if (t >= (long) ORC_LLM_VOCAB)
+            t = ORC_LLM_VOCAB - 1;
+          ids[n_ids++] = (int) t;
+        }
+    }
+  if (n_ids == 0)
+    ids[n_ids++] = ORC_LLM_BOS;
+
+  /* mount the shards: same model, disjoint block ranges, fresh KV */
+  for (long long i = 0; i < nshards; i++)
+    {
+      unsigned lo = (unsigned) ((i * ORC_LLM_BLOCKS) / nshards);
+      unsigned hi = (unsigned) (((i + 1) * ORC_LLM_BLOCKS) / nshards) - 1;
+      struct orc_inst inst;
+
+      if (orc_inst_begin (&eng.io, (int) i + 1, &inst) < 0)
+        goto bad_instances;
+      snprintf (cmd, sizeof cmd, "llm load %s", req->model);
+      if (orc_inst_write (&inst, cmd) < 0)
+        {
+          orc_inst_end (&inst);
+          goto bad_instances;
+        }
+      if (orc_inst_write (&inst, "llm kvreset") < 0)
+        {
+          orc_inst_end (&inst);
+          goto bad_instances;
+        }
+      snprintf (cmd, sizeof cmd, "llm slice %u:%u", lo, hi);
+      if (orc_inst_write (&inst, cmd) < 0)
+        {
+          orc_inst_end (&inst);
+          goto bad_instances;
+        }
+      len = orc_inst_read (&inst, text, sizeof text);
+      orc_inst_end (&inst);
+      if (len < 0)
+        goto bad_instances;
+    }
+
+  /* pipeline decode: feed the prompt, then sample + feed until EOS */
+  {
+    int pos = 0;
+    int generated = 0;
+
+    while (pos < n_ids + (int) ORC_LLM_MAX_NEW)
+      {
+        for (long long i = 0; i < nshards; i++)
+          {
+            struct orc_inst inst;
+
+            if (orc_inst_begin (&eng.io, (int) i + 1, &inst) < 0)
+              goto bad_instances;
+            if (i == 0)
+              snprintf (cmd, sizeof cmd, "llm step %d token %d",
+                        pos, ids[pos]);
+            else
+              {
+                if (orc_neuron_input_line9 (hidden, n_hidden, line,
+                                            sizeof line) == 0)
+                  {
+                    orc_inst_end (&inst);
+                    slot_set (orc_response_invalid (eng.slot,
+                              sizeof eng.slot, ORC_INVALID_VALUE, "input"));
+                    return;
+                  }
+                snprintf (cmd, sizeof cmd, "llm step %d vec %s", pos, line);
+              }
+            if (orc_inst_write (&inst, cmd) < 0)
+              {
+                orc_inst_end (&inst);
+                goto bad_instances;
+              }
+            len = orc_inst_read (&inst, text, sizeof text);
+            orc_inst_end (&inst);
+            if (len < 0)
+              goto bad_instances;
+            text[len < (long) sizeof text ? len : (long) sizeof text - 1] = '\0';
+            n_hidden = orc_llm_parse_hidden (text, (size_t) len,
+                                             hidden, ORC_LLM_D);
+            if (n_hidden <= 0)
+              {
+                slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                              ORC_INVALID_VALUE, "output"));
+                return;
+              }
+          }
+        if (pos >= n_ids - 1)
+          {
+            /* last shard holds the head: sample the next token */
+            struct orc_inst inst;
+            long next;
+
+            if (orc_inst_begin (&eng.io, (int) nshards, &inst) < 0)
+              goto bad_instances;
+            if (orc_inst_write (&inst, "llm sample 0 0 1.0 1") < 0)
+              {
+                orc_inst_end (&inst);
+                goto bad_instances;
+              }
+            len = orc_inst_read (&inst, text, sizeof text);
+            orc_inst_end (&inst);
+            if (len < 0)
+              goto bad_instances;
+            text[len < (long) sizeof text ? len : (long) sizeof text - 1] = '\0';
+            next = orc_llm_parse_next (text, (size_t) len);
+            if (next < 0)
+              {
+                slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                              ORC_INVALID_VALUE, "output"));
+                return;
+              }
+            if (next == (long) ORC_LLM_EOS || generated >= (int) ORC_LLM_MAX_NEW)
+              break;
+            if (n_ids < (int) (ORC_LLM_MAX_NEW + ORC_MAX_INPUT))
+              ids[n_ids++] = (int) next;
+            generated++;
+          }
+        pos++;
+      }
+    n_ids -= 0;
+    /* decode the generated ids through the first shard */
+    {
+      char tcmd[ORC_LLM_MAX_NEW * 6 + 32];
+      int tlen = snprintf (tcmd, sizeof tcmd, "llm tok2text ");
+
+      for (int i = 0; i < n_ids && tlen > 0; i++)
+        tlen += snprintf (tcmd + tlen, sizeof tcmd - (size_t) tlen,
+                          i ? ",%d" : "%d", ids[i]);
+      if (tlen > 0)
+        {
+          struct orc_inst inst;
+
+          if (orc_inst_begin (&eng.io, 1, &inst) == 0)
+            {
+              if (orc_inst_write (&inst, tcmd) == 0)
+                len = orc_inst_read (&inst, text, sizeof text);
+              orc_inst_end (&inst);
+            }
+        }
+    }
+  }
+
+  w = snprintf (eng.slot, sizeof eng.slot,
+                "{\"command\": \"shard\", \"format\": \"llm\", "
+                "\"model\": \"%s\", \"shards\": %lld, \"tokens\": [",
+                req->model, nshards);
+  if (w < 0 || (size_t) w >= sizeof eng.slot)
+    goto too_long;
+  off = (size_t) w;
+  for (int i = 0; i < n_ids; i++)
+    {
+      w = snprintf (eng.slot + off, sizeof eng.slot - off, "%s%d",
+                    i ? "," : "", ids[i]);
+      if (w < 0 || (size_t) w >= sizeof eng.slot - off)
+        goto too_long;
+      off += (size_t) w;
+    }
+  w = snprintf (eng.slot + off, sizeof eng.slot - off, "]}");
+  if (w < 0 || (size_t) w >= sizeof eng.slot - off)
+    goto too_long;
+  eng.slot_len = off + (size_t) w;
+  return;
+
+bad_instances:
+  slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                   ORC_INVALID_VALUE, "instances"));
+  return;
+too_long:
+  slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                   ORC_INVALID_TOOLONG, "shard"));
+}
+
 /* do_shard — phase E3: shard one .nn model over the /llm fleet.  The
  * model's computed layers 1..L-1 are split into N contiguous slices;
  * slice i runs on instance i+1 ("load <model>", "slice A:B", "input …"),
@@ -1709,6 +1935,11 @@ do_shard (const struct orc_request *req)
 
     memcpy (&magic, header, 4);
     memcpy (&version, header + 4, 2);
+    if (magic == 0x4C4C4D31u)          /* 'LLM1': generative model */
+      {
+        do_shard_llm (req);
+        return;
+      }
     if (magic != 0x4E455552u || (version != 2u && version != 3u
                                  && version != 4u && version != 5u))
       {

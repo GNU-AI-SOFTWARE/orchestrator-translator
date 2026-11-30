@@ -20,6 +20,14 @@ par un bump de `version`.
 
 ### Ajouté (post-0.1.2)
 
+- **Phase 1.5 — sharding pipeline `.llm`** : `{"command": "shard"}` détecte
+  le magic `LLM1` et découpe le transformer en pipeline sur /llm1..N
+  (plages de blocs `llm slice`, hidden D=32 passé en %.9g, KV-cache par
+  shard, dernier shard échantillonne).  En argmax, le décodage shardé est
+  bit-identique au décodage local (test e2e VM `test_shard_llm_e2e.sh`).
+  Nouveaux helpers wire : `orc_neuron_input_line9`, `orc_llm_parse_hidden`,
+  `orc_llm_parse_next`.
+
 - **C3 — sharding chaîné (phase E3)** : `{"command": "shard", "model", "shards", "run"}`
   découpe un `.nn` (v2/v3/v4/v5, v3 sparsique 64 bits) en slices contiguës
   jouées sur /llm1..N (`load` + `slice A:B` + `input`) ; les frontières ne
