@@ -132,6 +132,8 @@ orc_parse (const char *line, size_t len,
             req->command = ORC_CMD_WATCH;
           else if (strcmp (c, "autolearn") == 0)
             req->command = ORC_CMD_AUTOLEARN;
+          else if (strcmp (c, "conversation") == 0)
+            req->command = ORC_CMD_CONVERSATION;
           else
             {
               req->invalid = ORC_INVALID_VALUE;
@@ -212,6 +214,36 @@ orc_parse (const char *line, size_t len,
               return;
             }
           req->has_threshold = true;
+        }
+      else if (strcmp (keybuf, "rounds") == 0)
+        {
+          /* conversation: {"command": "conversation", "rounds": N, ...} */
+          size_t v0, v1;
+
+          if (skip_value (&sc, &v0, &v1) < 0)
+            {
+              req->invalid = ORC_INVALID_JSON;
+              return;
+            }
+          {
+            char numbuf[24];
+
+            if (v1 - v0 >= sizeof numbuf)
+              {
+                req->invalid = ORC_INVALID_TYPE;
+                set_detail (req, "rounds");
+                return;
+              }
+            memcpy (numbuf, sc.s + v0, v1 - v0);
+            numbuf[v1 - v0] = '\0';
+            req->rounds = atoll (numbuf);
+          }
+          if (req->rounds < 1 || req->rounds > 64)
+            {
+              req->invalid = ORC_INVALID_VALUE;
+              set_detail (req, "rounds");
+              return;
+            }
         }
       else if (strcmp (keybuf, "run_id") == 0)
         {
@@ -300,8 +332,10 @@ orc_parse (const char *line, size_t len,
       if (have_command)
         {
           /* fetch_run pairs a command with a nested run (the input
-           * is fetched, not given). */
-          if (req->command == ORC_CMD_FETCH_RUN && have_run && have_url)
+           * is fetched, not given); conversation likewise carries
+           * its descriptor in a nested "run". */
+          if ((req->command == ORC_CMD_FETCH_RUN && have_run && have_url)
+              || (req->command == ORC_CMD_CONVERSATION && have_run))
             return;
           req->invalid = ORC_INVALID_KEY;
           set_detail (req, "command");

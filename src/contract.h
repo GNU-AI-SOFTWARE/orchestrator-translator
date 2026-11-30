@@ -48,6 +48,10 @@ enum orc_command
     ORC_CMD_WATCH,        /* {"command": "watch"} (A4)               */
     ORC_CMD_AUTOLEARN,    /* {"command": "autolearn", "enabled": b,  */
                           /*  "threshold": x} (self-learning loop)   */
+    ORC_CMD_CONVERSATION, /* {"command": "conversation", "rounds": N, */
+                          /*  + descriptor keys} : the instances     */
+                          /*  talk to each other for N rounds, the    */
+                          /*  transcript is archived in /db           */
   };
 
 /* --- Readable reasons of the "invalid" response ----------------------- */
@@ -89,6 +93,7 @@ struct orc_request
     bool autolearn_enabled;
     bool has_threshold;
     double threshold;
+    long long rounds;      /* conversation: number of exchange rounds */
     /* When command is ORC_CMD_INVALID: */
     enum orc_invalid invalid;
     char invalid_detail[32];

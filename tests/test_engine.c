@@ -316,6 +316,26 @@ main (void)
     CHECK (mem->n_training == 2);   /* confidence 1.0 >= 1.0 */
   }
 
+  /* 17. Conversation: the instances talk to each other over rounds;
+   * the transcript is archived in training_data (conversation://). */
+  process ("{\"command\": \"conversation\", \"rounds\": 3,"
+           " \"run\": {\"instances\": 2, \"topologies\": [\"2,4,1\"],"
+           " \"input\": [0.5, 0.3], \"aggregate\": \"mean\"}}");
+  CHECK_STR (orc_engine_response (), "\"command\": \"conversation\"");
+  CHECK_STR (orc_engine_response (), "\"rounds\": 3");
+  CHECK_STR (orc_engine_response (), "\"archived\": true");
+  {
+    const struct orc_mem_state *mem =
+      orc_storage_mem_state (orc_engine_storage ());
+    int conv = 0;
+
+    for (int i = 0; i < mem->n_training; i++)
+      if (strncmp (mem->training[i].source_url, "conversation://", 15) == 0)
+        conv = 1;
+    CHECK (conv);                       /* transcript archived */
+    CHECK (mem->n_runs >= 3);           /* one run row per round */
+  }
+
   orc_engine_shutdown ();
   /* Leave the tree exactly as we found it (distcheck checks). */
   for (int i = 1; i <= 4; i++)

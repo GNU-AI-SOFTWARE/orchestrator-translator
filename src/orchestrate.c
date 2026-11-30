@@ -1495,6 +1495,148 @@ do_watch (void)
   eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
 }
 
+/* do_conversation — the 32 instances talk to each other: each round
+ * feeds the previous round's aggregate output back as the input of
+ * every instance, so the fleet converses.  Every round is a full run
+ * (persisted run + scored instances + learned weights + autolearn),
+ * and the whole transcript is archived in /db training_data as a
+ * "conversation://run-N" example (SHA-256 idempotent), ready for
+ * /entrainement --from-feedback. */
+static void
+do_conversation (const struct orc_request *req)
+{
+  static struct orc_sched_result sched;   /* 135 KiB: off the stack */
+  static char transcript[64 * 1024];
+  struct orc_descriptor desc = req->desc;
+  struct orc_aggregate agg;
+  struct orc_run_row run_row;
+  long long rounds = req->rounds > 0 ? req->rounds : 1;
+  long long first_run = 0;
+  double cur[ORC_MAX_INPUT];
+  int n_cur;
+  size_t off = 0;
+  int w;
+
+  if (desc.auto_topologies)
+    resolve_auto_topologies (&desc);
+  if (desc.n_topologies == 0 || desc.n_input == 0)
+    {
+      slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                       ORC_INVALID_VALUE, "run"));
+      return;
+    }
+
+  memcpy (cur, desc.input, sizeof cur);
+  n_cur = desc.n_input;
+  const int n_in0 = desc.n_input > ORC_MAX_INPUT ? ORC_MAX_INPUT
+                                                : desc.n_input;
+  transcript[0] = '\0';
+
+  for (long long r = 0; r < rounds; r++)
+    {
+      long long run_id = 0;
+
+      desc.n_input = n_cur;
+      memcpy (desc.input, cur, sizeof cur);
+      run_row.descriptor = desc.raw;
+      run_row.aggregate_strategy = desc.aggregate;
+      if (orc_storage_write_run (eng.storage, &run_row, &run_id) !=
+          ORC_ST_OK)
+        {
+          slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                           ORC_INVALID_LINE, "run"));
+          return;
+        }
+      if (r == 0)
+        first_run = run_id;
+
+      if (orc_scheduler_run (&eng.io, eng.storage, &desc, run_id,
+                             &sched) < 0
+          || orc_aggregate (desc.aggregate, &sched, &agg) < 0)
+        {
+          w = snprintf (eng.slot, sizeof eng.slot,
+                        "{\"command\": \"conversation\", \"rounds\": %lld, "
+                        "\"failed_round\": %lld, \"run_id\": %lld}",
+                        rounds, r + 1, run_id);
+          eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
+                         ? (size_t) w : 0;
+          return;
+        }
+
+      persist_scored_instances (run_id, &desc, &sched, &agg);
+      update_aggregator_state (&sched, &agg);
+      autolearn_feedback (run_id, &desc, &agg);
+
+      /* append this round to the transcript */
+      {
+        size_t r0 = off;
+
+        off += (size_t) snprintf (transcript + off,
+                                  sizeof transcript - off,
+                                  "%s{\"round\": %lld, \"input\": [",
+                                  r > 0 ? ", " : "", r + 1);
+        for (int i = 0; i < n_cur && off < sizeof transcript - 48; i++)
+          off += (size_t) snprintf (transcript + off,
+                                    sizeof transcript - off, "%s%.6g",
+                                    i > 0 ? ", " : "", cur[i]);
+        off += (size_t) snprintf (transcript + off,
+                                  sizeof transcript - off, "], \"output\": [");
+        for (int i = 0; i < agg.n && off < sizeof transcript - 48; i++)
+          off += (size_t) snprintf (transcript + off,
+                                    sizeof transcript - off, "%s%.6g",
+                                    i > 0 ? ", " : "", agg.out[i]);
+        snprintf (transcript + off, sizeof transcript - off,
+                  "], \"confidence\": %.3f}", agg.confidence);
+        if (off >= sizeof transcript - 64)
+          off = r0;   /* transcript full: keep what fits, stop growing */
+      }
+
+      /* next round: the aggregate output becomes the input, padded
+       * or truncated to the declared input width so every instance
+       * accepts it */
+      for (int i = 0; i < n_in0; i++)
+        cur[i] = i < agg.n ? agg.out[i] : 0.0;
+      n_cur = n_in0;
+    }
+
+  /* Archive the whole conversation in /db (training_data), checksum
+   * over the transcript only: re-running the same conversation dedups. */
+  {
+    char content[64 * 1024 + 128];
+    char url[64];
+    char sum[65];
+    struct orc_training_row row;
+    long long id = 0;
+
+    snprintf (content, sizeof content,
+              "{\"conversation\": [%s], \"rounds\": %lld, "
+              "\"run_id\": %lld}", transcript, rounds, first_run);
+    orc_sha256_hex (content, strlen (content), sum);
+    snprintf (url, sizeof url, "conversation://run-%lld", first_run);
+    row.source_url = url;
+    row.http_status = 0;
+    row.content = content;
+    row.checksum = sum;
+    (void) orc_storage_write_training (eng.storage, &row, &id);
+  }
+
+  w = snprintf (eng.slot, sizeof eng.slot,
+                "{\"command\": \"conversation\", \"rounds\": %lld, "
+                "\"run_id\": %lld, \"instances\": %d, "
+                "\"final_output\": [", rounds, first_run, desc.instances);
+  eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
+  {
+    size_t l = eng.slot_len;
+
+    for (int i = 0; i < n_cur && l < sizeof eng.slot - 32; i++)
+      l += (size_t) snprintf (eng.slot + l, sizeof eng.slot - l, "%s%.6g",
+                              i > 0 ? ", " : "", cur[i]);
+    l += (size_t) snprintf (eng.slot + l, sizeof eng.slot - l,
+                            "], \"archived\": true}");
+    eng.slot_len = l < sizeof eng.slot ? l : 0;
+  }
+}
+
 /* do_autolearn — configure the self-learning loop:
  * {"command": "autolearn"}            → report current settings
  * {"command": "autolearn", "enabled": true, "threshold": 0.9} */
@@ -1639,6 +1781,12 @@ orc_engine_process_line (const char *line, size_t len)
       pthread_mutex_lock (&eng.lock);
       do_autolearn (&req);
       pthread_mutex_unlock (&eng.lock);
+      return 0;
+
+    case ORC_CMD_CONVERSATION:
+      /* Runs synchronously like replay; the per-round runs are
+       * persisted as they happen. */
+      do_conversation (&req);
       return 0;
 
     default:
