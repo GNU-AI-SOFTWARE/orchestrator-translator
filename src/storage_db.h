@@ -12,6 +12,7 @@
 #ifndef ORC_STORAGE_DB_H
 #define ORC_STORAGE_DB_H
 
+#include <pthread.h>
 #include <sys/types.h>
 
 #include "storage.h"
@@ -24,6 +25,9 @@ struct orc_db
     int in_fd;                    /* child stdin  (we write) */
     int out_fd;                   /* child stdout (we read) */
     char bin[256];
+    pthread_mutex_t lock;         /* guards the static line/resp buffers:
+                                     the engine worker thread and the command
+                                     thread both submit through here */
   };
 
 int orc_db_open (struct orc_db *db, const char *spec,

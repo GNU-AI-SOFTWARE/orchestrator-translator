@@ -37,6 +37,7 @@ int
 orc_db_open (struct orc_db *db, const char *spec, const char *conninfo)
 {
   memset (db, 0, sizeof *db);
+  pthread_mutex_init (&db->lock, NULL);
   db->fd = -1;
   db->in_fd = -1;
   db->out_fd = -1;
@@ -119,6 +120,7 @@ orc_db_open (struct orc_db *db, const char *spec, const char *conninfo)
 void
 orc_db_close (struct orc_db *db)
 {
+  pthread_mutex_destroy (&db->lock);
   if (db->mode == 0)
     {
       if (db->fd >= 0)
@@ -416,35 +418,44 @@ orc_db_write_training (struct orc_db *db, const struct orc_training_row *row,
   static char line[ORC_DB_TRAIN_LINE_MAX];
   size_t n;
   int w;
+  enum orc_storage_status st;
+
+  /* static buffer: serialize against the command thread */
+  pthread_mutex_lock (&db->lock);
 
   w = snprintf (line, sizeof line,
                 "{\"table\": \"training_data\", \"row\": "
                 "{\"source_url\": ");
   if (w < 0 || (size_t) w >= sizeof line)
-    return ORC_ST_INVALID;
+    goto out;
   n = (size_t) w;
   n = put_json_str (line, n, sizeof line, row->source_url);
   if (n == 0)
-    return ORC_ST_INVALID;
+    goto out;
   w = snprintf (line + n, sizeof line - n,
                 ", \"http_status\": %ld, \"content\": ", row->http_status);
   if (w < 0 || (size_t) w >= sizeof line - n)
-    return ORC_ST_INVALID;
+    goto out;
   n += (size_t) w;
   n = put_json_str (line, n, sizeof line, row->content);
   if (n == 0)
-    return ORC_ST_INVALID;
+    goto out;
   w = snprintf (line + n, sizeof line - n, ", \"checksum\": ");
   if (w < 0 || (size_t) w >= sizeof line - n)
-    return ORC_ST_INVALID;
+    goto out;
   n += (size_t) w;
   n = put_json_str (line, n, sizeof line, row->checksum);
   if (n == 0)
-    return ORC_ST_INVALID;
+    goto out;
   w = snprintf (line + n, sizeof line - n, "}}");
   if (w < 0 || (size_t) w >= sizeof line - n)
-    return ORC_ST_INVALID;
-  return db_submit (db, line, id);
+    goto out;
+  st = db_submit (db, line, id);
+  pthread_mutex_unlock (&db->lock);
+  return st;
+out:
+  pthread_mutex_unlock (&db->lock);
+  return ORC_ST_INVALID;
 }
 
 enum orc_storage_status
@@ -493,10 +504,15 @@ orc_db_select (struct orc_db *db, const char *table,
   char line[512];
   size_t n;
   int w;
+  enum orc_storage_status st = ORC_ST_INVALID;
+
+  /* static response buffer: serialize against the worker thread and
+   * the command thread, both of which select through here */
+  pthread_mutex_lock (&db->lock);
 
   w = snprintf (line, sizeof line, "{\"select\": \"%s\"", table);
   if (w < 0 || (size_t) w >= sizeof line)
-    return ORC_ST_INVALID;
+    goto out;
   n = (size_t) w;
   if (where_col != NULL)
     {
@@ -507,15 +523,18 @@ orc_db_select (struct orc_db *db, const char *table,
                     where_col, is_num ? "" : "\"", where_val,
                     is_num ? "" : "\"");
       if (w < 0 || (size_t) w >= sizeof line - n)
-        return ORC_ST_INVALID;
+        goto out;
       n += (size_t) w;
     }
   w = snprintf (line + n, sizeof line - n, ", \"limit\": %ld}", limit);
   if (w < 0 || (size_t) w >= sizeof line - n)
-    return ORC_ST_INVALID;
+    goto out;
 
   if (db_roundtrip (db, line, resp, sizeof resp) < 0)
-    return ORC_ST_TRANSPORT;
+    {
+      st = ORC_ST_TRANSPORT;
+      goto out;
+    }
 
   /* Response: {"count": N, "rows": [ ... ]} — extract the array
    * body.  An {"invalid": ...} or {"empty": true} answer maps to
@@ -530,17 +549,17 @@ orc_db_select (struct orc_db *db, const char *table,
             *count = 0;
             if (cap > 0)
               out[0] = '\0';
-            return ORC_ST_EMPTY;
+            st = ORC_ST_EMPTY;
           }
-        return ORC_ST_INVALID;
+        goto out;
       }
     p += strlen ("\"rows\": [");
     {
-      const char *end = strrchr (resp, ']');
+      const char *e = strrchr (resp, ']');
 
-      if (end == NULL || end < p)
-        return ORC_ST_INVALID;
-      size_t body = (size_t) (end - p);
+      if (e == NULL || e < p)
+        goto out;
+      size_t body = (size_t) (e - p);
 
       if (body >= cap)
         body = cap - 1;
@@ -552,8 +571,11 @@ orc_db_select (struct orc_db *db, const char *table,
 
       *count = c != NULL ? atol (c + strlen ("\"count\": ")) : 0;
     }
-    return *count > 0 ? ORC_ST_OK : ORC_ST_EMPTY;
+    st = *count > 0 ? ORC_ST_OK : ORC_ST_EMPTY;
   }
+out:
+  pthread_mutex_unlock (&db->lock);
+  return st;
 }
 
 /* Phase A4: one aggregator_state row (learned weight, versioned). */

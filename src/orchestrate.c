@@ -704,37 +704,42 @@ persist_scored_instances (long long run_id,
                           const struct orc_sched_result *sched,
                           const struct orc_aggregate *agg)
 {
-  for (int i = 0; i < sched->n; i++)
-    {
-      struct orc_inst_row row;
-      char input_json[1024];
-      char output_json[ORC_MAX_OUTPUT * 16 + 4];
-      long long id = 0;
+  /* a3_rows/a3_scratch are shared with the command thread
+     (history/replay/metrics): serialize on eng.lock.  Lock order is
+     always eng.lock -> storage, never the reverse. */
+  pthread_mutex_lock (&eng.lock);
+    for (int i = 0; i < sched->n; i++)
+      {
+        struct orc_inst_row row;
+        char input_json[1024];
+        char output_json[ORC_MAX_OUTPUT * 16 + 4];
+        long long id = 0;
 
-      row.run_id = run_id;
-      row.topology = sched->inst[i].topology;
-      if (orc_storage_json_vector (desc->input, desc->n_input, input_json,
-                                   sizeof input_json) == 0)
-        strcpy (input_json, "null");
-      row.input = input_json;
-      if (sched->inst[i].ok)
-        {
-          if (orc_storage_json_vector (sched->inst[i].out,
-                                       sched->inst[i].n_out, output_json,
-                                       sizeof output_json) == 0)
-            strcpy (output_json, "null");
-          row.output = output_json;
-        }
-      else
-        row.output = NULL;
-      row.status = sched->inst[i].ok ? "ok" : "failed";
-      row.has_score = sched->inst[i].ok && agg != NULL;
-      row.score = row.has_score
-                  ? orc_cosine (sched->inst[i].out, sched->inst[i].n_out,
-                                agg->out, agg->n)
-                  : 0;
-      (void) orc_storage_write_instance (eng.storage, &row, &id);
-    }
+        row.run_id = run_id;
+        row.topology = sched->inst[i].topology;
+        if (orc_storage_json_vector (desc->input, desc->n_input, input_json,
+                                     sizeof input_json) == 0)
+          strcpy (input_json, "null");
+        row.input = input_json;
+        if (sched->inst[i].ok)
+          {
+            if (orc_storage_json_vector (sched->inst[i].out,
+                                         sched->inst[i].n_out, output_json,
+                                         sizeof output_json) == 0)
+              strcpy (output_json, "null");
+            row.output = output_json;
+          }
+        else
+          row.output = NULL;
+        row.status = sched->inst[i].ok ? "ok" : "failed";
+        row.has_score = sched->inst[i].ok && agg != NULL;
+        row.score = row.has_score
+                    ? orc_cosine (sched->inst[i].out, sched->inst[i].n_out,
+                                  agg->out, agg->n)
+                    : 0;
+        (void) orc_storage_write_instance (eng.storage, &row, &id);
+      }
+  pthread_mutex_unlock (&eng.lock);
 }
 
 /* autolearn_feedback — the self-learning loop: when autolearn is on
@@ -749,55 +754,60 @@ static void
 autolearn_feedback (long long run_id, const struct orc_descriptor *desc,
                     const struct orc_aggregate *agg)
 {
-  bool enabled;
-  double threshold;
-  char content[8192];
-  char url[64];
-  char sum[65];
-  struct orc_training_row row;
-  long long id = 0;
-  size_t off = 0;
-
+  /* a3_rows/a3_scratch are shared with the command thread
+     (history/replay/metrics): serialize on eng.lock.  Lock order is
+     always eng.lock -> storage, never the reverse. */
   pthread_mutex_lock (&eng.lock);
-  enabled = eng.autolearn;
-  threshold = eng.autolearn_threshold;
-  pthread_mutex_unlock (&eng.lock);
+    bool enabled;
+    double threshold;
+    char content[8192];
+    char url[64];
+    char sum[65];
+    struct orc_training_row row;
+    long long id = 0;
+    size_t off = 0;
 
-  if (!enabled || agg->confidence < threshold)
-    return;
+    /* already under eng.lock (wrapper above) */
+    enabled = eng.autolearn;
+    threshold = eng.autolearn_threshold;
 
-  off += (size_t) snprintf (content + off, sizeof content - off,
-                            "{\"input\": [");
-  for (int i = 0; i < desc->n_input && off < sizeof content - 32; i++)
-    off += (size_t) snprintf (content + off, sizeof content - off, "%s%.6g",
-                              i > 0 ? ", " : "", desc->input[i]);
-  off += (size_t) snprintf (content + off, sizeof content - off,
-                            "], \"output\": [");
-  for (int i = 0; i < agg->n && off < sizeof content - 32; i++)
-    off += (size_t) snprintf (content + off, sizeof content - off, "%s%.6g",
-                              i > 0 ? ", " : "", agg->out[i]);
-  /* The checksum covers ONLY the (input, output) pair: run_id and
-   * confidence are metadata, so re-running the same task dedups. */
-  {
-    size_t klen = off + (size_t) snprintf (content + off,
-                                           sizeof content - off, "]");
-    orc_sha256_hex (content, klen, sum);
-    snprintf (content + off, sizeof content - off,
-              "], \"run_id\": %lld, \"confidence\": %.3f}",
-              run_id, agg->confidence);
-  }
-  snprintf (url, sizeof url, "autolearn://run-%lld", run_id);
-  row.source_url = url;
-  row.http_status = 0;
-  row.content = content;
-  row.checksum = sum;
-  if (orc_storage_write_training (eng.storage, &row, &id) == ORC_ST_OK)
+    if (!enabled || agg->confidence < threshold)
+      goto unlock;
+
+    off += (size_t) snprintf (content + off, sizeof content - off,
+                              "{\"input\": [");
+    for (int i = 0; i < desc->n_input && off < sizeof content - 32; i++)
+      off += (size_t) snprintf (content + off, sizeof content - off, "%s%.6g",
+                                i > 0 ? ", " : "", desc->input[i]);
+    off += (size_t) snprintf (content + off, sizeof content - off,
+                              "], \"output\": [");
+    for (int i = 0; i < agg->n && off < sizeof content - 32; i++)
+      off += (size_t) snprintf (content + off, sizeof content - off, "%s%.6g",
+                                i > 0 ? ", " : "", agg->out[i]);
+    /* The checksum covers ONLY the (input, output) pair: run_id and
+     * confidence are metadata, so re-running the same task dedups. */
     {
-      pthread_mutex_lock (&eng.lock);
-      eng.autolearn_count++;
-      pthread_mutex_unlock (&eng.lock);
+      size_t klen = off + (size_t) snprintf (content + off,
+                                             sizeof content - off, "]");
+      orc_sha256_hex (content, klen, sum);
+      snprintf (content + off, sizeof content - off,
+                "], \"run_id\": %lld, \"confidence\": %.3f}",
+                run_id, agg->confidence);
     }
-  /* DUPLICATE: the same run was already archived — nothing to do. */
+    snprintf (url, sizeof url, "autolearn://run-%lld", run_id);
+    row.source_url = url;
+    row.http_status = 0;
+    row.content = content;
+    row.checksum = sum;
+    if (orc_storage_write_training (eng.storage, &row, &id) == ORC_ST_OK)
+      {
+        eng.autolearn_count++;   /* already under eng.lock (wrapper) */
+      }
+    /* DUPLICATE: the same run was already archived — nothing to do. */
+    goto out;
+unlock:
+out:
+  pthread_mutex_unlock (&eng.lock);
 }
 
 /* update_aggregator_state — after each run, EMA of the mean score per
@@ -806,130 +816,135 @@ static void
 update_aggregator_state (const struct orc_sched_result *sched,
                          const struct orc_aggregate *agg)
 {
-  for (int i = 0; i < sched->n; i++)
-    {
-      const char *topo;
-      double sum = 0;
-      int cnt = 0;
-      long count = 0;
-      long long version = 1;
-      double old_weight = -1;
-      struct orc_aggregator_row row;
-      long long id = 0;
+  /* a3_rows/a3_scratch are shared with the command thread
+     (history/replay/metrics): serialize on eng.lock.  Lock order is
+     always eng.lock -> storage, never the reverse. */
+  pthread_mutex_lock (&eng.lock);
+    for (int i = 0; i < sched->n; i++)
+      {
+        const char *topo;
+        double sum = 0;
+        int cnt = 0;
+        long count = 0;
+        long long version = 1;
+        double old_weight = -1;
+        struct orc_aggregator_row row;
+        long long id = 0;
 
-      if (!sched->inst[i].ok)
-        continue;
-      topo = sched->inst[i].topology;
-      for (int j = 0; j < sched->n; j++)
-        if (sched->inst[j].ok && strcmp (sched->inst[j].topology, topo) == 0)
-          {
-            sum += orc_cosine (sched->inst[j].out, sched->inst[j].n_out,
-                               agg->out, agg->n);
-            cnt++;
-          }
-      if (cnt == 0)
-        continue;
-
-      /* current version/weight of this topology (latest row) */
-      if (orc_storage_select (eng.storage, "aggregator_state", "topology",
-                              topo, 64, a3_rows, sizeof a3_rows,
-                              &count) == ORC_ST_OK)
-        {
-          struct scanner sc;
-
-          scan_init (&sc, a3_rows, strlen (a3_rows), a3_scratch,
-                     sizeof a3_scratch);
-          while (sc.pos < sc.len)
+        if (!sched->inst[i].ok)
+          continue;
+        topo = sched->inst[i].topology;
+        for (int j = 0; j < sched->n; j++)
+          if (sched->inst[j].ok && strcmp (sched->inst[j].topology, topo) == 0)
             {
-              char tbuf[ORC_MAX_TOPOLOGY + 1] = "";
-              char vbuf[24] = "";
-              char wbuf[32] = "";
-
-              skip_ws (&sc);
-              if (peek (&sc) != '{')
-                break;
-              next (&sc);
-              skip_ws (&sc);
-              if (peek (&sc) != '}')
-                for (;;)
-                  {
-                    size_t kl = 0;
-                    const char *k = parse_string (&sc, &kl);
-                    size_t v0, v1;
-
-                    if (k == NULL)
-                      break;
-                    skip_ws (&sc);
-                    if (next (&sc) != ':')
-                      break;
-                    skip_ws (&sc);
-                    if (skip_value (&sc, &v0, &v1) < 0)
-                      break;
-                    if (kl == 8 && memcmp (k, "topology", 8) == 0)
-                      {
-                        size_t n = v1 - v0;
-
-                        if (n >= 2 && n - 2 < sizeof tbuf)
-                          {
-                            memcpy (tbuf, sc.s + v0 + 1, n - 2);
-                            tbuf[n - 2] = '\0';
-                          }
-                      }
-                    else if (kl == 7 && memcmp (k, "version", 7) == 0)
-                      {
-                        size_t n = v1 - v0;
-
-                        if (n < sizeof vbuf)
-                          {
-                            memcpy (vbuf, sc.s + v0, n);
-                            vbuf[n] = '\0';
-                          }
-                      }
-                    else if (kl == 6 && memcmp (k, "weight", 6) == 0)
-                      {
-                        size_t n = v1 - v0;
-
-                        if (n < sizeof wbuf)
-                          {
-                            memcpy (wbuf, sc.s + v0, n);
-                            wbuf[n] = '\0';
-                          }
-                      }
-                    skip_ws (&sc);
-                    {
-                      int c = next (&sc);
-
-                      if (c == ',')
-                        {
-                          skip_ws (&sc);
-                          continue;
-                        }
-                      break;
-                    }
-                  }
-              if (tbuf[0] != '\0')
-                {
-                  long long cv = atoll (vbuf);
-
-                  if (cv >= version)
-                    {
-                      version = cv + 1;
-                      old_weight = atof (wbuf);
-                    }
-                }
-              skip_ws (&sc);
-              if (peek (&sc) == ',')
-                next (&sc);
+              sum += orc_cosine (sched->inst[j].out, sched->inst[j].n_out,
+                                 agg->out, agg->n);
+              cnt++;
             }
-        }
+        if (cnt == 0)
+          continue;
 
-      row.topology = topo;
-      row.version = version;
-      row.weight = old_weight >= 0
-                   ? 0.7 * old_weight + 0.3 * (sum / cnt)
-                   : sum / cnt;
-      (void) orc_storage_write_aggregator (eng.storage, &row, &id);
-    }
+        /* current version/weight of this topology (latest row) */
+        if (orc_storage_select (eng.storage, "aggregator_state", "topology",
+                                topo, 64, a3_rows, sizeof a3_rows,
+                                &count) == ORC_ST_OK)
+          {
+            struct scanner sc;
+
+            scan_init (&sc, a3_rows, strlen (a3_rows), a3_scratch,
+                       sizeof a3_scratch);
+            while (sc.pos < sc.len)
+              {
+                char tbuf[ORC_MAX_TOPOLOGY + 1] = "";
+                char vbuf[24] = "";
+                char wbuf[32] = "";
+
+                skip_ws (&sc);
+                if (peek (&sc) != '{')
+                  break;
+                next (&sc);
+                skip_ws (&sc);
+                if (peek (&sc) != '}')
+                  for (;;)
+                    {
+                      size_t kl = 0;
+                      const char *k = parse_string (&sc, &kl);
+                      size_t v0, v1;
+
+                      if (k == NULL)
+                        break;
+                      skip_ws (&sc);
+                      if (next (&sc) != ':')
+                        break;
+                      skip_ws (&sc);
+                      if (skip_value (&sc, &v0, &v1) < 0)
+                        break;
+                      if (kl == 8 && memcmp (k, "topology", 8) == 0)
+                        {
+                          size_t n = v1 - v0;
+
+                          if (n >= 2 && n - 2 < sizeof tbuf)
+                            {
+                              memcpy (tbuf, sc.s + v0 + 1, n - 2);
+                              tbuf[n - 2] = '\0';
+                            }
+                        }
+                      else if (kl == 7 && memcmp (k, "version", 7) == 0)
+                        {
+                          size_t n = v1 - v0;
+
+                          if (n < sizeof vbuf)
+                            {
+                              memcpy (vbuf, sc.s + v0, n);
+                              vbuf[n] = '\0';
+                            }
+                        }
+                      else if (kl == 6 && memcmp (k, "weight", 6) == 0)
+                        {
+                          size_t n = v1 - v0;
+
+                          if (n < sizeof wbuf)
+                            {
+                              memcpy (wbuf, sc.s + v0, n);
+                              wbuf[n] = '\0';
+                            }
+                        }
+                      skip_ws (&sc);
+                      {
+                        int c = next (&sc);
+
+                        if (c == ',')
+                          {
+                            skip_ws (&sc);
+                            continue;
+                          }
+                        break;
+                      }
+                    }
+                if (tbuf[0] != '\0')
+                  {
+                    long long cv = atoll (vbuf);
+
+                    if (cv >= version)
+                      {
+                        version = cv + 1;
+                        old_weight = atof (wbuf);
+                      }
+                  }
+                skip_ws (&sc);
+                if (peek (&sc) == ',')
+                  next (&sc);
+              }
+          }
+
+        row.topology = topo;
+        row.version = version;
+        row.weight = old_weight >= 0
+                     ? 0.7 * old_weight + 0.3 * (sum / cnt)
+                     : sum / cnt;
+        (void) orc_storage_write_aggregator (eng.storage, &row, &id);
+      }
+  pthread_mutex_unlock (&eng.lock);
 }
 
 /* resolve_auto_topologies — "topologies": "auto" picks the K best
@@ -1228,107 +1243,114 @@ do_history (void)
 static void
 do_replay (long long run_id)
 {
-  char idbuf[24];
-  long count = 0;
-  enum orc_storage_status st;
-  static struct orc_request req2;       /* 72 KiB: off the stack */
-  struct scanner sc;
-  static struct orc_sched_result sched;   /* 135 KiB: off the demuxer stack */
-  struct orc_aggregate agg;
-  struct orc_run_row run_row;
-  long long new_id = 0;
-  double sv[ORC_MAX_OUTPUT];
-  int sn = 0;
-  bool match = false;
-  int w;
+  /* a3_rows/a3_scratch are shared with the worker thread: the
+     select+scan head runs under eng.lock (order eng.lock -> storage). */
+  pthread_mutex_lock (&eng.lock);
+    char idbuf[24];
+    long count = 0;
+    enum orc_storage_status st;
+    static struct orc_request req2;       /* 72 KiB: off the stack */
+    struct scanner sc;
+    static struct orc_sched_result sched;   /* 135 KiB: off the demuxer stack */
+    struct orc_aggregate agg;
+    struct orc_run_row run_row;
+    long long new_id = 0;
+    double sv[ORC_MAX_OUTPUT];
+    int sn = 0;
+    bool match = false;
+    int w;
 
-  snprintf (idbuf, sizeof idbuf, "%lld", run_id);
-  st = orc_storage_select (eng.storage, "runs", "id", idbuf, 1,
-                           a3_rows, sizeof a3_rows, &count);
-  if (st != ORC_ST_OK)
-    {
-      w = snprintf (eng.slot, sizeof eng.slot,
-                    "{\"command\": \"replay\", \"run_id\": %lld, "
-                    "\"error\": \"not_found\"}", run_id);
-      eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
-                       ? (size_t) w : 0;
-      return;
-    }
+    snprintf (idbuf, sizeof idbuf, "%lld", run_id);
+    st = orc_storage_select (eng.storage, "runs", "id", idbuf, 1,
+                             a3_rows, sizeof a3_rows, &count);
+    if (st != ORC_ST_OK)
+      {
+        w = snprintf (eng.slot, sizeof eng.slot,
+                      "{\"command\": \"replay\", \"run_id\": %lld, "
+                      "\"error\": \"not_found\"}", run_id);
+        eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
+                         ? (size_t) w : 0;
+        goto r_unlock;
+      }
 
-  /* First row: extract the descriptor (and the strategy). */
-  scan_init (&sc, a3_rows, strlen (a3_rows), a3_scratch,
-             sizeof a3_scratch);
-  skip_ws (&sc);
-  if (peek (&sc) == '{')
-    next (&sc);
-  a3_desc[0] = '\0';
-  {
-    /* walk keys of the first row object */
+    /* First row: extract the descriptor (and the strategy). */
+    scan_init (&sc, a3_rows, strlen (a3_rows), a3_scratch,
+               sizeof a3_scratch);
     skip_ws (&sc);
-    if (peek (&sc) != '}')
-      for (;;)
-        {
-          size_t kl = 0;
-          const char *k = parse_string (&sc, &kl);
-          size_t v0, v1;
-
-          if (k == NULL)
-            break;
-          skip_ws (&sc);
-          if (next (&sc) != ':')
-            break;
-          skip_ws (&sc);
-          if (skip_value (&sc, &v0, &v1) < 0)
-            break;
-          if (kl == 10 && memcmp (k, "descriptor", 10) == 0)
-            {
-              size_t n = v1 - v0;
-
-              if (n >= sizeof a3_desc)
-                n = sizeof a3_desc - 1;
-              memcpy (a3_desc, sc.s + v0, n);
-              a3_desc[n] = '\0';
-            }
-          skip_ws (&sc);
+    if (peek (&sc) == '{')
+      next (&sc);
+    a3_desc[0] = '\0';
+    {
+      /* walk keys of the first row object */
+      skip_ws (&sc);
+      if (peek (&sc) != '}')
+        for (;;)
           {
-            int c = next (&sc);
+            size_t kl = 0;
+            const char *k = parse_string (&sc, &kl);
+            size_t v0, v1;
 
-            if (c == ',')
+            if (k == NULL)
+              break;
+            skip_ws (&sc);
+            if (next (&sc) != ':')
+              break;
+            skip_ws (&sc);
+            if (skip_value (&sc, &v0, &v1) < 0)
+              break;
+            if (kl == 10 && memcmp (k, "descriptor", 10) == 0)
               {
-                skip_ws (&sc);
-                continue;
-              }
-            break;
-          }
-        }
-  }
-  if (a3_desc[0] == '\0')
-    {
-      slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
-                                       ORC_INVALID_FIELD, "descriptor"));
-      return;
-    }
+                size_t n = v1 - v0;
 
-  /* Parse the stored descriptor. */
-  scan_init (&sc, a3_desc, strlen (a3_desc), a3_scratch,
-             sizeof a3_scratch);
-  memset (&req2, 0, sizeof req2);
-  if (parse_descriptor (&sc, &req2) < 0)
-    {
-      slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
-                                       ORC_INVALID_JSON, NULL));
-      return;
+                if (n >= sizeof a3_desc)
+                  n = sizeof a3_desc - 1;
+                memcpy (a3_desc, sc.s + v0, n);
+                a3_desc[n] = '\0';
+              }
+            skip_ws (&sc);
+            {
+              int c = next (&sc);
+
+              if (c == ',')
+                {
+                  skip_ws (&sc);
+                  continue;
+                }
+              break;
+            }
+          }
     }
-  /* A stored "topologies": "auto" descriptor must be resolved again
-   * against the learned weights before the replay runs. */
-  if (req2.desc.auto_topologies)
-    resolve_auto_topologies (&req2.desc);
-  if (req2.desc.n_topologies == 0)
-    {
-      slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
-                                       ORC_INVALID_VALUE, "topologies"));
-      return;
-    }
+    if (a3_desc[0] == '\0')
+      {
+        slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                         ORC_INVALID_FIELD, "descriptor"));
+        goto r_unlock;
+      }
+
+    /* Parse the stored descriptor. */
+    scan_init (&sc, a3_desc, strlen (a3_desc), a3_scratch,
+               sizeof a3_scratch);
+    memset (&req2, 0, sizeof req2);
+    if (parse_descriptor (&sc, &req2) < 0)
+      {
+        slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                         ORC_INVALID_JSON, NULL));
+        goto r_unlock;
+      }
+    /* A stored "topologies": "auto" descriptor must be resolved again
+     * against the learned weights before the replay runs. */
+    if (req2.desc.auto_topologies)
+      resolve_auto_topologies (&req2.desc);
+    if (req2.desc.n_topologies == 0)
+      {
+        slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                         ORC_INVALID_VALUE, "topologies"));
+        goto r_unlock;
+      }
+
+  pthread_mutex_unlock (&eng.lock);
+
+  pthread_mutex_unlock (&eng.lock);
 
   /* One run at a time: replay while a run is live would fight over
    * the instances. */
@@ -1519,6 +1541,10 @@ do_replay (long long run_id)
     eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
                      ? (size_t) w : 0;
   }
+
+ r_unlock:
+  pthread_mutex_unlock (&eng.lock);
+
 }
 
 /* do_watch (phase A4) — pure-POSIX state view: current run, recent
