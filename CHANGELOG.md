@@ -20,6 +20,14 @@ par un bump de `version`.
 
 ### Ajouté (post-0.1.2)
 
+- **C3 — sharding chaîné (phase E3)** : `{"command": "shard", "model", "shards", "run"}`
+  découpe un `.nn` (v2/v3/v4/v5, v3 sparsique 64 bits) en slices contiguës
+  jouées sur /llm1..N (`load` + `slice A:B` + `input`) ; les frontières ne
+  tombent que derrière une couche ≤ ORC_MAX_INPUT (chaînage texte).  Le
+  forward shardé == forward local à 1e-6 (test e2e VM
+  `tests/test_shard_big_e2e.sh`, modèle 64,10^6,64,10^6,64,10 ≈ 2.56×10^8
+  poids logiques sur 3 shards).
+
 - **World-agent v1** : `{"command": "agent", "goal", "tools", "max_turns",
   "instance"}` — boucle bornée sur /llm<N>, allowlist d'outils exécutés
   en-process, run rejouable, transcript `agent://run-N`, métriques

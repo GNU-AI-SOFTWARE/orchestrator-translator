@@ -1673,9 +1673,11 @@ do_shard (const struct orc_request *req)
   static char text[ORC_INST_TEXT_MAX];
   double cur[ORC_MAX_INPUT];
   double out[ORC_MAX_OUTPUT];
-  uint8_t header[32];
+  uint8_t header[64];   /* v3 NetworkTopologyV3 is 52 bytes */
   uint8_t lc;
-  uint16_t sizes[8];
+  uint32_t sizes[8];
+  bool sparse = false;
+
   int n_cur, n_out = 0;
   long long nshards;
   int fd, w, layer_lo;
@@ -1688,10 +1690,11 @@ do_shard (const struct orc_request *req)
       return;
     }
 
-  /* Dense .nn header (v2/v4): magic u32, version u16, layer_count u8,
-   * layer_sizes u16[8].  Sparse v3 sharding is rejected explicitly. */
+  /* .nn header: magic u32, version u16, layer_count u8 at offset 6.
+   * v2/v4/v5: layer_sizes u16[8] at offset 7; v3: u32[8] at offset 10.
+   * 64 bytes cover the whole v3 NetworkTopologyV3 (52 bytes). */
   fd = open (req->model, O_RDONLY);
-  if (fd < 0 || read (fd, header, sizeof header) != (ssize_t) sizeof header)
+  if (fd < 0 || read (fd, header, sizeof header) < 6)
     {
       if (fd >= 0)
         close (fd);
@@ -1706,12 +1709,14 @@ do_shard (const struct orc_request *req)
 
     memcpy (&magic, header, 4);
     memcpy (&version, header + 4, 2);
-    if (magic != 0x4E455552u || (version != 2u && version != 4u))
+    if (magic != 0x4E455552u || (version != 2u && version != 3u
+                                 && version != 4u && version != 5u))
       {
         slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
                                          ORC_INVALID_VALUE, "model"));
         return;
       }
+    sparse = version == 3u;
   }
   lc = header[6];
   if (lc < 2 || lc > 8)
@@ -1720,8 +1725,13 @@ do_shard (const struct orc_request *req)
                                        ORC_INVALID_VALUE, "model"));
       return;
     }
-  for (int i = 0; i < 8; i++)
-    memcpy (&sizes[i], header + 7 + 2 * i, 2);
+  if (sparse)
+    /* v3: NetworkTopologyV3 — layer_count u8, pad[3], layer_sizes u32[8] */
+    for (int i = 0; i < 8; i++)
+      memcpy (&sizes[i], header + 10 + 4 * i, 4);
+  else
+    for (int i = 0; i < 8; i++)
+      memcpy (&sizes[i], header + 7 + 2 * i, 2);
 
   nshards = req->shards;
   if (nshards < 1)
@@ -1731,6 +1741,38 @@ do_shard (const struct orc_request *req)
   if (nshards > ORC_MAX_INSTANCES)
     nshards = ORC_MAX_INSTANCES;
 
+  /* Slice boundaries may only fall after a layer whose width fits the
+   * next slice's input vector (ORC_MAX_INPUT values per "input" line):
+   * a slice ending on a wide layer cannot be chained.  Pick up to
+   * nshards-1 evenly spread boundaries among the admissible ones. */
+  int bounds[8];
+  int nb = 0;
+
+  for (int j = 1; j <= lc - 2 && nb < 8; j++)
+    if (sizes[j] <= ORC_MAX_INPUT)
+      bounds[nb++] = j;
+  if (nshards - 1 > nb)
+    nshards = nb + 1;
+  {
+    int picked[8];
+    int np = 0;
+
+    for (long long k = 0; k < nshards - 1; k++)
+      {
+        int idx = (int) ((k * nb) / (nshards - 1));
+
+        while (idx < nb && np > 0 && bounds[idx] <= picked[np - 1])
+          idx++;
+        if (idx >= nb)
+          break;
+        picked[np++] = bounds[idx];
+      }
+    nshards = np + 1;
+    for (int k = 0; k < np; k++)
+      bounds[k] = picked[k];
+    nb = np;
+  }
+
   n_cur = req->desc.n_input > ORC_MAX_INPUT ? ORC_MAX_INPUT
                                              : req->desc.n_input;
   memcpy (cur, req->desc.input, (size_t) n_cur * sizeof cur[0]);
@@ -1738,11 +1780,7 @@ do_shard (const struct orc_request *req)
   layer_lo = 1;
   for (long long i = 0; i < nshards; i++)
     {
-      /* Split layers 1..lc-1 into N contiguous chunks, first chunks get
-       * the remainder. */
-      int chunk = (int) ((lc - 1) / nshards
-                         + (i < (lc - 1) % nshards ? 1 : 0));
-      int layer_hi = layer_lo + chunk - 1;
+      int layer_hi = (i < nb) ? bounds[i] : lc - 1;
       struct orc_inst inst;
       char cmd[600];
       char input_line[ORC_MAX_INPUT * 16 + 2];
