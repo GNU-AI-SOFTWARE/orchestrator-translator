@@ -13,8 +13,9 @@ either version 3 of the License, or (at your option) any later version.
 > Prompt à fournir tel quel à un agent de codage. Objectif : doter
 > `/orchestrate` d'une commande `agent` qui transforme la pile GNU AI en
 > un **agent « world agent »** : une boucle qui fait agir le LLM sur le
-> système via des outils, le LLM n'étant **scriptable que par
-> l'intermédiaire des translators** (I/O POSIX sur les nœuds montés).
+> système via des outils. Le LLM est **scriptable par un simple fichier
+> `.sh` qui appelle directement les translators** — aucun démon, aucune
+> API spéciale, aucun accès direct au modèle.
 
 ## 0. Règles de licence et de propriété intellectuelle (à respecter à la lettre)
 
@@ -42,19 +43,17 @@ Le world agent est codé **dans orchestrator-translator uniquement** :
 | `src/agent.c`, `src/agent.h` | **nouveau** : la boucle agent, les outils, la trace |
 | `src/instio.c/.h` | transport **inchangé** : le agent parle aux instances UNIQUEMENT via `orc_instio` (`node:/llm` en Hurd, `dir:<path>` en test) |
 | `src/neuron.c/.h` | formats wire existants (`orc_neuron_input_line`, `orc_neuron_parse_outputs`) |
-| `src/storage.h`, `src/storage_db.c` | persistance de la session agent dans `/db` (`storage_write_run`, `storage_write_training`, …) |
+| `src/storage.h`, `src/storage_db.c` | persistance de la session agent dans `/db` |
 | `src/scheduler.c/.h` | file FIFO existante : un `agent` soumis pendant un run actif est mis en file, jamais rejeté `busy` |
+| `scripts/gnuai.sh` | **nouveau** : script GNU AI directement depuis les commandes des translators (voir §5) |
+| `scripts/llm-say.sh` | **nouveau** : cas particulier `/llm<N>` de `gnuai.sh` (voir §4) |
+| `tests/llm-stub.sh` | **nouveau** : LLM scripté pour les tests, en UN simple fichier qui touche directement aux fichiers du nœud translator (voir §6) |
+| `tests/test_agent.sh`, `tests/test_agent_e2e.sh`, `tests/test_scriptable.sh` | tests d'acceptation (voir §6) |
 | `SPEC.md`, `README.md`, `PLAN.md` | documenter la commande et le contrat |
-| `tests/test_agent.sh`, `tests/test_agent_e2e.sh` | tests d'acceptation fournis (voir §6) |
-| `tests/Makefile.am`, `tests/fuzz.sh` | enregistrer les tests et les seeds fuzz |
 
 **Interdit** : modifier les poids du modèle, lire le fichier `.nn`
 directement, linker une bibliothèque du neuron-translator, ouvrir une
-socket. Le LLM n'est adressé **que** par `write`/`read` POSIX sur le nœud
-`/llm<N>` monté (via `orc_instio`) : c'est ce qui rend le LLM scriptable
-par les translators — n'importe quel processus qui append sur
-`llm<N>.in` et réécrit `llm<N>.out` (mode `dir:`) peut remplacer le LLM,
-ce que fait exactement `tests/test_agent.sh`.
+socket, ou introduire un démon/fichier espion dans l'orchestrateur.
 
 ## 2. Contrat de la commande (gelé, à implémenter tel quel)
 
@@ -68,11 +67,10 @@ Une ligne JSON par `write` sur `/orchestrate`, une ligne de réponse par
 
 - `goal` : **obligatoire**, chaîne 1..4096 caractères.
 - `tools` : optionnel, tableau de noms d'outils (sous-ensemble de
-  l'allowlist §3), défaut = tous les outils en lecture seule + `db_insert`.
+  l'allowlist §3), défaut = outils read-only + `db_insert`.
 - `max_turns` : optionnel, entier 1..64, défaut 16.
 - `instance` : optionnel, entier ≥ 1, défaut 1 → quel `/llm<N>` pilote.
-- Toute violation → la réponse habituelle `{"invalid": "<reason>"}`
-  (`ORC_INVALID_FIELD` / `ORC_INVALID_TYPE` / `ORC_INVALID_VALUE`).
+- Toute violation → la réponse habituelle `{"invalid": "<reason>"}`.
 
 Réponse (une ligne JSON) :
 
@@ -90,7 +88,7 @@ Réponse (une ligne JSON) :
   atteint sans answer), `"error"` (échec d'outil, champ `"error"`).
 - Chaque tour est persisté dans `/db` avant exécution de l'outil
   (reprise sur crash via `{"command": "replay", "run_id": N}` existant) ;
-  la transcription complète est archivée dans `training_data` avec
+  la transcription est archivée dans `training_data` avec
   `source_url = "agent://run-<N>"` (même pattern que `conversation://`).
 - Métriques E5 : ajouter `gnuai_agent_runs_total` et
   `gnuai_agent_turns_total` à `{"command": "metrics"}`.
@@ -106,81 +104,132 @@ Allowlist (schéma JSON strict, args bornés par `ORC_MAX_LINE`) :
 - `db_insert {"table": "...", "row": {...}}` → via `storage_write_*`.
 - `web_get {"url": "http://..."}` → GET uniquement, via la mécanique
   `fetch` existante, boucle locale/VM seulement.
-- `run {"descriptor": {...}}` → soumet un sous-run via la file FIFO (jamais de rejet `busy`).
-- `replay {"run_id": N}`, `history {}`, `watch {}`, `status {}`, `metrics {}` → introspection read-only, en réutilisant les handlers existants.
+- `run {"descriptor": {...}}` → sous-run via la file FIFO (jamais rejeté `busy`).
+- `replay {"run_id": N}`, `history {}`, `watch {}`, `status {}`, `metrics {}` → introspection read-only (handlers existants réutilisés).
 
-Outil inconnu ou hors allowlist → `{"invalid": "..."}` ou `state: "error"`
-selon le moment ; jamais d'exécution.
+Outil inconnu ou hors allowlist → `{"invalid": "..."}` ou `state: "error"` ;
+jamais d'exécution.
 
-## 4. Protocole textuel agent ⇄ nœud /llm (scriptable via le translator)
+## 4. Script-er le LLM : un simple fichier `.sh` appelle directement le translator
 
-Par tour, l'orchestrateur :
+C'est l'interface de scriptage officielle du LLM. **Aucun démon, aucune
+API spéciale** : un simple script fait deux appels POSIX sur le nœud monté
+— `write` de la ligne de commande/entrée, `read` de l'état — exactement
+comme `scripts/llm-say.sh` :
 
-1. construit le prompt texte (préambule système + `goal` + trace JSON des
-   tours précédents), borné à `ORC_MAX_LINE` ;
-2. l'écrit en **une ligne** sur `/llm<instance>` via `orc_instio`
-   (append sur `llm<N>.in` en mode `dir:`) — le neurone phase 4 vectorise
-   ce texte (`inf_text_to_vector`, couche d'entrée 256, un octet par
-   position) ;
-3. **poll** l'état du nœud (read sur `llm<N>.out` / read du nœud) jusqu'à
-   ce que le texte change ou timeout (5 s, retenter) — ce polling rend le
-   LLM remplaçable par un script (les tests l'utilisent) ;
-4. extrait la section `Agent:` de l'état et lit **une ligne JSON** :
-   - appel d'outil : `{"tool": "<nom>", "args": {...}}` → exécuter
-     l'outil §3, résultat borné (≤ 64 Ko) ajouté à la trace, tour suivant ;
-   - réponse finale : `{"answer": "<texte>"}` → `state: "done"`, fin.
-5. si le plafond `max_turns` est atteint → `state: "max_turns"`.
+```sh
+#!/bin/sh
+# llm-say.sh — script the LLM through its translator node ONLY.
+# usage: llm-say.sh /llm1 "texte du prompt"
+node=$1; shift
+if [ -e "$node/input" ]; then
+    printf '%s\n' "$*" > "$node/input"   # entrée texte (phase 4) du nœud
+else
+    printf '%s\n' "$*" > "$node"         # ligne de commande sur le nœud
+fi
+cat "$node"                               # read de l'état
+```
 
-Le décodage vectoriel→texte (sortie 256 logits/octet, argmax glouton) est
-le codec public de la phase 4 du neurone ; le réécrire dans
-`src/agent.c` en suivant `SPEC.md` (neuron) section 2, sans copier de
-code externe.
+- Sur GNU/Hurd avec le neurone monté : `scripts/llm-say.sh /llm1 "question"`.
+- En test (`dir:` transport) le « nœud » est la paire de fichiers
+  `llm<N>.in` (commandes ajoutées) / `llm<N>.out` (état lu) : un simple
+  script y fait `printf '%s\n' "$line" >> llm1.in` puis `cat llm1.out`.
+  C'est exactement ce que fait `tests/llm-stub.sh`, UN fichier `.sh`
+  autonome qui joue le LLM pour les tests — `test_agent.sh` ne fait que
+  le lancer en arrière-plan.
+- Conséquence pour l'agent : par tour, l'orchestrateur (a) construit le
+  prompt texte (préambule + `goal` + trace, borné à `ORC_MAX_LINE`),
+  (b) l'écrit en UNE ligne sur `/llm<instance>` via `orc_instio`,
+  (c) **poll** l'état du nœud jusqu'au changement (timeout 5 s) — ce poll
+  est ce qui permet à n'importe quel simple `.sh` de remplacer le LLM,
+  (d) extrait la section `Agent:` de l'état et lit UNE ligne JSON :
+  `{"tool": "<nom>", "args": {...}}` → exécute l'outil §3, résultat borné
+  (≤ 64 Ko) dans la trace, tour suivant ; ou `{"answer": "<texte>"}` →
+  `state: "done"`. Plafond `max_turns` → `state: "max_turns"`.
+- Le codec texte (entrée 256 octets/position ; sortie = argmax sur 256
+  logits) est le codec public de la phase 4 du neurone (`SPEC.md`
+  neuron §2) ; le réécrire dans `src/agent.c` sans copier de code externe.
 
-## 5. « GNU AI scriptable »
+## 5. GNU AI scriptable directement depuis les commandes des translators
 
-- Côté hôte (vérification) : la commande `agent` fonctionne sur le
-  binaire stdio exactement comme `run`/`status` :
-  `echo '{"command": "agent", "goal": "..."}' | src/orchestrator-translator --instances dir:inst --storage mem`
-- Côté Hurd : `echo '{"command": "agent", ...}' | tee /orchestrate` puis `cat /orchestrate`.
-- Côté HTTP : ajouter `POST /agent` au binaire `gnuai-api`
-  (httpfs-translator, même pattern que `POST /run` : le corps EST la
-  commande, la réponse du nœud est renvoyée en `application/json`).
-- Démo : `scripts/agent-demo.sh` montre les trois façons de script-er.
+C'est la propriété centrale : **tout le projet se pilote en écrivant une
+ligne de commande sur un nœud translator et en lisant la ligne de réponse**
+— depuis n'importe quel simple fichier `.sh`, sans API spéciale :
+
+| Nœud | Commande (une ligne écrite sur le nœud) | Réponse (read) |
+|---|---|---|
+| `/orchestrate` | descripteur de run, `{"command": "agent", "goal": ...}`, `status`, `result`, `history`, `metrics`, `replay`, … | trio JSON / ligne JSON |
+| `/db` | `{"table": ..., "row": ...}` ou `{"select": ...}` | `{"ok": true, "id": N}`, lignes JSON |
+| `/llm<N>` (+ `/input`) | ligne de commande / texte | état du neurone (`Output:`, `Agent:`) |
+| `/web/<url>` | aucun (GET implicite) | contenu ; `…/status` pour le code HTTP |
+| `/entrainement` | commandes du client `inference` | rapports d'entraînement |
+
+Un simple `.sh` suffit — `scripts/gnuai.sh` est le driver générique :
+
+```sh
+scripts/gnuai.sh /orchestrate '{"command": "status"}'
+scripts/gnuai.sh /orchestrate '{"command": "agent", "goal": "...", "max_turns": 8}'
+scripts/gnuai.sh /db '{"table": "training_data", "row": {"source_url": "...", "content": "...", "checksum": "..."}}'
+scripts/llm-say.sh /llm1 "question"        # cas particulier /llm<N>
+```
+
+(`gnuai.sh <node> '<commande>'` = `printf '%s\n' "$cmd" | tee "$node"` puis
+`cat "$node"` ; en mode vérification hôte : `echo '<commande>' | gnuai.sh
+--stdin src/orchestrator-translator --instances dir:inst --storage mem`.)
+
+Le **world agent n'est qu'une de ces commandes** : `{"command": "agent"}`
+sur `/orchestrate`, scriptable comme `status` ou un run. Côté HTTP,
+`POST /agent` sur `gnuai-api` (même pattern que `POST /run`). Démo :
+`scripts/agent-demo.sh`. Le test `tests/test_scriptable.sh` pilote toute
+la pile (run, status, result, history, metrics, replay, /llm) uniquement
+par commandes de nœuds, depuis un seul script `.sh`.
 
 ## 6. Tests à livrer / à faire passer (fournis dans cette PR)
 
+- `tests/llm-stub.sh` — **le LLM scripté en un simple fichier `.sh`** :
+  pour chaque nouvelle ligne N ajoutée à `llm<N>.in`, copie
+  `replies/resp<N>` sur `llm<N>.out`. Aucun lien avec l'orchestrateur,
+  que des appels directs aux fichiers du nœud translator.
 - `tests/test_agent.sh` — hôte, tout POSIX, sans Hurd ni PostgreSQL :
-  LLM **scripté par les translators** (processus d'arrière-plan qui lit
-  `llm1.in` et réécrit `llm1.out`), transport `dir:` + `mem`. Scénarios :
-  réponse en 1 tour ; scénario 3 tours avec `db_insert` puis `answer`
-  (assertions sur `state`, `turns`, ordre de la trace, lignes écrites
-  sur `llm1.in`) ; plafond `max_turns` → `"max_turns"` ; `goal` manquant
-  et outil inconnu → `{"invalid": ...}` ; `replay` du run agent.
-  **Skip (77)** tant que `{"command": "agent"}` n'est pas implémenté.
-- `tests/test_agent_e2e.sh` — VM Hurd QEMU uniquement (`GNUAI_VM_TEST=1`
-  et `/orchestrate` monté, sinon skip 77) : commande via le nœud
-  `/orchestrate` et via `POST /agent` de `gnuai-api` (si `GNUAI_API_PORT`),
-  run archivé dans `/db` (`training_data`, `agent://run-N`).
-- `tests/Makefile.am` : ajouter les deux scripts à `TESTS` et `EXTRA_DIST`.
-- `tests/fuzz.sh` : seeds `agent` ajoutés (mutation du parser, 0 crash).
-- `make check` doit rester vert (26 tests existants + nouveaux).
+  lance `tests/llm-stub.sh` en arrière-plan, transport `dir:` + `mem`.
+  Scénarios : réponse en 1 tour ; 2 tours `db_insert` puis `answer`
+  (assertions sur `state`, `turns`, ordre de la trace, lignes écrites sur
+  `llm1.in`) ; plafond `max_turns` ; `goal` manquant / outil inconnu /
+  `max_turns` > 64 → `{"invalid": ...}` ; `replay` du run agent ;
+  **scriptabilité directe** : un simple `sh -c 'printf ... >> llm1.in; cat llm1.out'`
+  pilote le nœud sans le stub. **Skip (77)** tant que `{"command": "agent"}`
+  n'est pas implémenté.
+- `tests/test_agent_e2e.sh` — VM Hurd QEMU (`GNUAI_VM_TEST=1` et
+  `/orchestrate` monté, sinon skip 77) : commande via le nœud
+  `/orchestrate` (avec `scripts/gnuai.sh`), `history`, `POST /agent`
+  (loopback), et `scripts/llm-say.sh /llm1 "ping"` contre le vrai
+  neurone monté.
+- `tests/test_scriptable.sh` — **GNU AI scriptable directement depuis
+  les commandes des translators** : un seul script `.sh` pilote run,
+  status, result, history, metrics, replay sur `/orchestrate` et le
+  nœud `/llm<N>`, uniquement par « une ligne écrite, une ligne lue ».
+- `tests/Makefile.am` : enregistrer les scripts (`TESTS`, `EXTRA_DIST` :
+  `test_agent.sh`, `test_agent_e2e.sh`, `test_scriptable.sh`, `llm-stub.sh`).
+- `tests/fuzz.sh` : seeds `agent` (mutation du parser, 0 crash).
+- `make check` doit rester vert (tests existants + nouveaux).
 
 ## 7. Critères d'acceptation
 
-- [ ] `make check` vert sur hôte ; `tests/test_agent.sh` passe (plus de skip 77).
-- [ ] E2E VM : `tests/test_agent_e2e.sh` passe avec `GNUAI_VM_TEST=1`.
+- [ ] `make check` vert sur hôte ; `tests/test_agent.sh` passe (plus de skip 77) et `tests/test_scriptable.sh` passe (GNU AI piloté uniquement par commandes de translators, depuis un simple `.sh`).
+- [ ] E2E VM : `tests/test_agent_e2e.sh` passe avec `GNUAI_VM_TEST=1`, dont `llm-say.sh /llm1 "ping"`.
+- [ ] Le LLM est scriptable par un simple `.sh` appelant directement le translator (`scripts/llm-say.sh`, `tests/llm-stub.sh`) — démontré par les tests, sans démon côté orchestrateur.
 - [ ] Fuzz : 2000 mutations des commandes `agent`, 0 crash, rejets `invalid` propres.
 - [ ] Aucune régression de perf (forward dense < 200 µs, run 32 < 10 s, seuils `docs/BENCHMARKS.md`).
-- [ ] Reprise sur crash : tuer le translator mid-agent, `replay` rejoue la session (couvert comme A3/test_pg.sh).
-- [ ] La file FIFO gère un `agent` soumis pendant un run actif (`{"state": "queued", "position": N}`).
+- [ ] Reprise sur crash : `replay` rejoue la session agent.
+- [ ] File FIFO : un `agent` soumis pendant un run actif → `{"state": "queued", "position": N}`.
 - [ ] En-têtes GPL-3.0-or-later sur tout fichier nouveau ; **aucun code copié de Mistral ou d'ailleurs**.
 - [ ] Aucun secret, aucune URL externe, aucune donnée personnelle dans code, tests ou logs.
-- [ ] `SPEC.md` / `README.md` / `PLAN.md` à jour ; `docs/WORLD-AGENT.md` (schéma de la boucle + des outils + sécurité) ajouté.
+- [ ] `SPEC.md` / `README.md` / `PLAN.md` à jour ; `docs/WORLD-AGENT.md` ajouté.
 
 ## 8. Interdictions
 
 - Ne pas coder la boucle agent ailleurs que dans orchestrator-translator.
-- Ne pas adresser le LLM autrement que par I/O POSIX sur le nœud translator monté.
+- Ne pas adresser le LLM autrement que par I/O POSIX sur le nœud translator monté (write/read) — scriptable par un simple `.sh`, pas par un démon interne.
 - Ne pas copier de code de Mistral (ou autre) : inspiration conceptuelle seule.
 - Ne pas exposer le bac à sable (pas de tunnel, pas d'écoute publique, pas d'egress).
 - Ne pas casser les contrats gelés : trio JSON, protocoles `/db` et `/orchestrate`, `.nn` v2/v3/v4 chargeables, pas de mutation des poids en inférence.

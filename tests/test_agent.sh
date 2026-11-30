@@ -3,17 +3,17 @@
 # SPDX-FileCopyrightText: 2026 Claire Ivanenka <claire@gnu-ai.org>
 #
 # Acceptance test of the world-agent command ({"command": "agent"}).
-# The LLM is SCRIPTED THROUGH THE TRANSLATOR INTERFACE ONLY: a
-# background process watches llm1.in (the prompt lines the orchestrator
-# writes to the /llm node) and rewrites llm1.out (the state text the
-# orchestrator reads back) from resp<N> files — exactly what any script
-# can do in dir: mode to replace the neuron.  No special API, no model
-# file access.
+# The LLM is SCRIPTED BY ONE SIMPLE FILE — tests/llm-stub.sh — which
+# calls the translator node files directly (llm<N>.in / llm<N>.out),
+# exactly like any plain .sh can (see scripts/llm-say.sh).  No daemon
+# inside the orchestrator, no special API.
 #
 # Runs on any POSIX system, without Hurd, without PostgreSQL.
 # Skips (77) while {"command": "agent"} is not implemented.
 
 set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
 
 # The verification binary speaks the line protocol on stdio: on
 # GNU/Hurd it is built as orchestrator-translator-repl; everywhere
@@ -42,27 +42,8 @@ fi
 
 WORK=$(mktemp -d)
 
-# The scripted LLM: when the orchestrator appends prompt line number N
-# to llm1.in, copy resp<N> over llm1.out (the node state text).  The
-# turn counter lives in $WORK/n so each scenario can reset it.
-scripted_llm() {
-    while :; do
-        n=0
-        [ -f "$WORK/n" ] && n=$(cat "$WORK/n" 2>/dev/null)
-        if [ -f "$WORK/llm1.in" ]; then
-            lines=$(wc -l < "$WORK/llm1.in" | tr -d ' ')
-            if [ "$lines" -gt "$n" ]; then
-                n=$lines
-                echo "$n" > "$WORK/n"
-                if [ -f "$WORK/resp$n" ]; then
-                    cp "$WORK/resp$n" "$WORK/llm1.out"
-                fi
-            fi
-        fi
-        sleep 0.1 2>/dev/null || sleep 1
-    done
-}
-scripted_llm &
+# The scripted LLM: ONE simple file, calling the node files directly.
+"$HERE/llm-stub.sh" "$WORK" 1 "$WORK" &
 LLM_PID=$!
 
 agent() {
@@ -154,6 +135,15 @@ printf '%s' "$L2" | grep -q '"run_id": 1' \
 case "$L2" in
     *'"invalid"'*) fail "replay of an agent run must not be invalid: $L2" ;;
 esac
+
+# --- 6. The LLM is scriptable by ONE plain .sh calling the translator ---
+# Directly, without the stub: write a line on the node, read its state.
+reset_instance
+S=$(sh -c "printf '%s\n' 'ping' >> '$WORK/llm1.in' && cat '$WORK/llm1.out'")
+printf '%s' "$S" | grep -q 'idle' \
+    || fail "a plain sh snippet must drive the node (write llm1.in, read llm1.out): $S"
+[ "$(wc -l < "$WORK/llm1.in" | tr -d ' ')" = 1 ] \
+    || fail "the plain sh snippet must have appended one line to llm1.in"
 
 if [ "$FAIL" = 0 ]; then
     say "test_agent: OK"

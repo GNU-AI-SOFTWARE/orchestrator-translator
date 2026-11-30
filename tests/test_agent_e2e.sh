@@ -18,9 +18,9 @@ FAIL=0
 say() { printf '%s\n' "$*"; }
 fail() { say "test_agent_e2e: FAIL: $*"; FAIL=1; }
 
-# --- 1. Agent command over the /orchestrate node ------------------------
-R=$(echo '{"command": "agent", "goal": "réponds pong", "max_turns": 4}' \
-        | tee /orchestrate >/dev/null && cat /orchestrate)
+# --- 1. Agent command over the /orchestrate node, via scripts/gnuai.sh -
+R=$("$(dirname "$0")/../scripts/gnuai.sh" /orchestrate \
+        '{"command": "agent", "goal": "réponds pong", "max_turns": 4}')
 printf '%s' "$R" | grep -q '"run_id":' \
     || fail "no run_id in the agent response: $R"
 case "$R" in
@@ -30,9 +30,15 @@ printf '%s' "$R" | grep -q '"state":' \
     || fail "no state in the agent response: $R"
 
 # --- 2. The agent run shows up in the history ---------------------------
-H=$(echo '{"command": "history"}' | tee /orchestrate >/dev/null && cat /orchestrate)
+H=$("$(dirname "$0")/../scripts/gnuai.sh" /orchestrate '{"command": "history"}')
 printf '%s' "$H" | grep -q '"run_id":' \
     || fail "history must list the agent run: $H"
+
+# --- 2b. The LLM is scriptable by one plain .sh calling the translator --
+if [ -e /llm1 ]; then
+    S=$("$(dirname "$0")/../scripts/llm-say.sh" /llm1 "ping")
+    [ -n "$S" ] || fail "llm-say.sh /llm1 ping returned an empty state: $S"
+fi
 
 # --- 3. Same command over gnuai-api (loopback only) ---------------------
 if [ -n "${GNUAI_API_PORT:-}" ]; then
