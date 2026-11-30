@@ -18,6 +18,22 @@ par un bump de `version`.
 
 ## [Unreleased]
 
+### Ajouté (post-0.1.2)
+
+- **World-agent v1** : `{"command": "agent", "goal", "tools", "max_turns",
+  "instance"}` — boucle bornée sur /llm<N>, allowlist d'outils exécutés
+  en-process, run rejouable, transcript `agent://run-N`, métriques
+  `gnuai_agent_runs_total` / `gnuai_agent_turns_total`
+- **World-agent v2** : `"fleet": N` (vote majoritaire des lignes `Agent:`
+  sur /llm1..N), `web_get` réel via le nœud /web (httpfs), `node_write`
+  restreint à /tmp/gnuai-agent/
+- **Sécurité** : échappement JSON de `where_col`/`where_val` dans les
+  selects /db ; sérialisation des buffers statiques partagés entre thread
+  worker et thread de commande (mutex `orc_db` + `eng.lock`)
+- `history` porte désormais `run_id` ; `scripts/gnuai.sh` écrit en
+  O_APPEND (les nœuds répondent EROFS à O_TRUNC)
+- `tests/test_security.sh` : injection/robustesse du parser de commandes
+
 ### Ajouté
 
 - **Versionnage itératif** : `scripts/release.sh iterate` (bump patch auto à
