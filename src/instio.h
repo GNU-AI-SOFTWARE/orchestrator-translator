@@ -31,6 +31,11 @@ struct orc_instio
     char base[256];                 /* "<base>" or "<path>/" */
     char neuron_bin[256];           /* node mode: translator path */
     bool mount;                     /* node mode: settrans at begin */
+    int nodes;                      /* phase 4.1: logical nodes the fleet
+                                     * is partitioned into (default 1) */
+    int fleet;                      /* phase 4.1: fleet size (instances
+                                     * 1..fleet exist); default
+                                     * ORC_MAX_INSTANCES */
   };
 
 struct orc_inst
@@ -53,6 +58,21 @@ int orc_instio_open (struct orc_instio *io, const char *spec,
  * attach the neuron translator with settrans.  Returns 0 or -1
  * with errno. */
 int orc_inst_begin (struct orc_instio *io, int id, struct orc_inst *inst);
+
+/* Phase 4.1: partition the fleet into N logical nodes (id 1..M maps to
+ * node (id-1)/per_node, per_node = ORC_MAX_INSTANCES/N).  N is clamped
+ * to [1, ORC_MAX_INSTANCES]. */
+void orc_instio_set_nodes (struct orc_instio *io, int nodes);
+
+/* Instances per logical node: fleet/nodes (>= 1). */
+int orc_instio_per_node (const struct orc_instio *io);
+
+/* Phase 4.1: declare the fleet size so per-node partitioning matches the
+ * real number of /llm nodes (per_node = fleet/nodes). */
+void orc_instio_set_fleet (struct orc_instio *io, int fleet);
+
+/* Node index (0-based) owning global instance ID. */
+int orc_inst_node_of (const struct orc_instio *io, int id);
 
 /* Write ONE full command line (newline added here): a topology
  * line or an input line.  One write RPC is one command on the

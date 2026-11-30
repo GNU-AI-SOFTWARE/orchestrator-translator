@@ -65,6 +65,8 @@ static struct
       {
         char topology[ORC_MAX_TOPOLOGY + 1];
         bool ok;
+        int id;                  /* phase 4.1: global instance id */
+        int node;                /* phase 4.1: owning node */
       } inst[ORC_MAX_INSTANCES];
     char strategy[16];
     struct orc_aggregate agg;       /* valid when run_state == RUN_DONE */
@@ -143,15 +145,17 @@ build_status_into (char *buf, size_t cap)
   if (!eng.has_run)
     {
       w = snprintf (buf, cap, "{\"run_id\": 0, \"state\": \"idle\","
-                   " \"instances\": []}");
+                   " \"nodes\": %d, \"instances\": []}",
+                   eng.io.nodes > 0 ? eng.io.nodes : 1);
       return w > 0 && (size_t) w < cap ? (size_t) w : 0;
     }
 
   const char *state = eng.run_state == RUN_DONE ? "done"
                       : eng.run_state == RUN_RUNNING ? "running" : "failed";
 
-  w = snprintf (buf, cap, "{\"run_id\": %lld, \"state\": \"%s\", \"instances\": [",
-               eng.run_id, state);
+  w = snprintf (buf, cap, "{\"run_id\": %lld, \"state\": \"%s\", \"nodes\": %d,"
+               " \"instances\": [",
+               eng.run_id, state, eng.io.nodes > 0 ? eng.io.nodes : 1);
   if (w < 0 || (size_t) w >= cap)
     return 0;
   n = (size_t) w;
@@ -164,15 +168,52 @@ build_status_into (char *buf, size_t cap)
       if (i > 0 && n + 1 < cap)
         buf[n++] = ',';
       w = snprintf (buf + n, cap - n,
-                    "{\"id\": %d, \"topology\": \"%s\","
+                    "{\"id\": %d, \"node\": %d, \"topology\": \"%s\","
                     " \"state\": \"%s\"}",
-                    i + 1, esc,
+                    eng.inst[i].id ? eng.inst[i].id : i + 1,
+                    eng.inst[i].node,
+                    esc,
                     eng.inst[i].ok ? "done" : "failed");
       if (w < 0 || (size_t) w >= cap - n)
         return 0;
       n += (size_t) w;
     }
-  w = snprintf (buf + n, cap - n, "]}");
+  /* phase 4.1: per-node placement counts of the last run */
+  {
+    int nodes = eng.io.nodes > 0 ? eng.io.nodes : 1;
+    int counts[ORC_MAX_INSTANCES];
+
+    memset (counts, 0, sizeof counts);
+    for (int i = 0; i < eng.n_instances && i < ORC_MAX_INSTANCES; i++)
+      if (eng.inst[i].ok && eng.inst[i].node < nodes)
+        counts[eng.inst[i].node]++;
+  }
+  w = snprintf (buf + n, cap - n, "]");
+  if (w < 0 || (size_t) w >= cap - n)
+    return 0;
+  n += (size_t) w;
+  /* phase 4.1: per-node placement counts of the last run */
+  {
+    int nodes = eng.io.nodes > 0 ? eng.io.nodes : 1;
+    int counts[ORC_MAX_INSTANCES];
+
+    memset (counts, 0, sizeof counts);
+    for (int i = 0; i < eng.n_instances && i < ORC_MAX_INSTANCES; i++)
+      if (eng.inst[i].ok && eng.inst[i].node < nodes)
+        counts[eng.inst[i].node]++;
+    w = snprintf (buf + n, cap - n, ", \"placement\": [");
+    if (w < 0 || (size_t) w >= cap - n)
+      return 0;
+    n += (size_t) w;
+    for (int k = 0; k < nodes; k++)
+      {
+        w = snprintf (buf + n, cap - n, "%s%d", k ? "," : "", counts[k]);
+        if (w < 0 || (size_t) w >= cap - n)
+          return 0;
+        n += (size_t) w;
+      }
+    w = snprintf (buf + n, cap - n, "]}");
+  }
   if (w < 0 || (size_t) w >= cap - n)
     return 0;
   return n + (size_t) w;
@@ -285,6 +326,8 @@ run_worker (void *arg)
       {
         strcpy (eng.inst[i].topology, sched.inst[i].topology);
         eng.inst[i].ok = sched.inst[i].ok;
+        eng.inst[i].id = sched.inst[i].id;
+        eng.inst[i].node = sched.inst[i].node;
       }
     if (!agg_ok)
       eng.run_state = RUN_FAILED;           /* no instance answered */
@@ -339,6 +382,8 @@ run_worker (void *arg)
             strcpy (eng.inst[i].topology,
                     next.topologies[i % next.n_topologies]);
             eng.inst[i].ok = false;
+            eng.inst[i].id = 0;
+            eng.inst[i].node = 0;
           }
         pthread_mutex_unlock (&eng.lock);
         if (pthread_create (&ntid, NULL, run_worker, &eng.pending) == 0)
@@ -2302,6 +2347,8 @@ orc_engine_init (const struct orc_config *cfg)
   if (orc_instio_open (&eng.io, cfg->instio, cfg->neuron_bin,
                        cfg->mount) < 0)
     return -1;
+  orc_instio_set_nodes (&eng.io, cfg->nodes > 0 ? cfg->nodes : 1);
+  orc_instio_set_fleet (&eng.io, cfg->fleet > 0 ? cfg->fleet : ORC_MAX_INSTANCES);
   if (orc_storage_open (&eng.storage, cfg->storage, cfg->conninfo) < 0)
     return -1;
   eng.valid = true;

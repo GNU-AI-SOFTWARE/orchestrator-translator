@@ -20,6 +20,15 @@ par un bump de `version`.
 
 ### Ajouté (post-0.1.2)
 
+- **Phase 4.1 — placement multi-nœuds** : options `--nodes N` / `--fleet M`
+  (défaut 1 / 64), `orc_instio_set_nodes` / `orc_instio_set_fleet` /
+  `orc_instio_per_node` / `orc_inst_node_of`.  Le scheduler place
+  l'instance k en round-robin (`node = k % nodes`, `id` par nœud).  Le
+  statut JSON gagne `"nodes": N`, `"node": k` par instance et un tableau
+  final `"placement": [c0,...,cN-1]`.  Test e2e VM
+  `test_multinode_e2e.sh` : 32 instances sur 4 nœuds → `[8,8,8,8]`,
+  32/32 OK.
+
 - **Phase 1.5 — sharding pipeline `.llm`** : `{"command": "shard"}` détecte
   le magic `LLM1` et découpe le transformer en pipeline sur /llm1..N
   (plages de blocs `llm slice`, hidden D=32 passé en %.9g, KV-cache par

@@ -24,6 +24,8 @@ struct orc_inst_out
     bool ok;                         /* an output vector was collected */
     double out[ORC_MAX_OUTPUT];
     int n_out;
+    int id;                          /* phase 4.1: global instance id used */
+    int node;                        /* phase 4.1: node owning that id */
   };
 
 struct orc_sched_result

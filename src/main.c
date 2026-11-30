@@ -66,6 +66,10 @@ print_help (void)
             " and exit\n");
     printf ("      --instances S   instance transport:"
             " node:/llm (default) | dir:<path>\n");
+    printf ("      --nodes N       partition the fleet into N logical"
+            " nodes (phase 4.1, default 1)\n");
+    printf ("      --fleet M       fleet size in /llm nodes (phase 4.1,"
+            " default 64)\n");
     printf ("      --neuron PATH   neuron translator binary"
             " (node mode)\n");
     printf ("      --no-mount      do not settrans;"
@@ -119,6 +123,10 @@ handle_options (int argc, char *argv[], struct orc_config *cfg)
                 }
             if (strcmp (argv[i], "--instances") == 0)
                 cfg->instio = argv[++i];
+            else if (strcmp (argv[i], "--nodes") == 0)
+                cfg->nodes = atoi (argv[++i]);
+            else if (strcmp (argv[i], "--fleet") == 0)
+                cfg->fleet = atoi (argv[++i]);
             else if (strcmp (argv[i], "--neuron") == 0)
                 cfg->neuron_bin = argv[++i];
             else if (strcmp (argv[i], "--storage") == 0)
@@ -147,6 +155,8 @@ main (int argc, char *argv[])
     int transport_failures = 0;
 
     cfg.mount = true;                        /* node mode default */
+    cfg.nodes = 1;                           /* phase 4.1 default */
+    cfg.fleet = 64;
 
     if (handle_options (argc, argv, &cfg))
         return EXIT_SUCCESS;

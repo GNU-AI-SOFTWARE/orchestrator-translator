@@ -80,6 +80,10 @@ static struct argp_option options[] = {
    "neuron translator binary settrans starts (default"
    " /hurd/sigmoid-neuron-translator)", 0},
   {"no-mount", 'M', 0, 0, "reuse already mounted instances", 0},
+  {"nodes", 'N', "N", 0,
+   "partition the fleet into N logical nodes (phase 4.1, default 1)", 0},
+  {"fleet", 'F', "M", 0,
+   "fleet size in /llm nodes (phase 4.1, default 64)", 0},
   {"storage", 's', "SPEC", 0,
    "storage backend: db:/db (default), dbexec:<bin> or mem"
    " (tests only)", 0},
@@ -108,6 +112,12 @@ parse_opt (int key, char *arg, struct argp_state *state)
     case 'M':
       cfg_no_mount = true;
       break;
+    case 'N':
+      cfg.nodes = atoi (arg);
+      break;
+    case 'F':
+      cfg.fleet = atoi (arg);
+      break;
     case 's':
       cfg.storage = arg;
       break;
@@ -119,6 +129,10 @@ parse_opt (int key, char *arg, struct argp_state *state)
       exit (EXIT_SUCCESS);
     case ARGP_KEY_SUCCESS:
       cfg.mount = !cfg_no_mount;
+      if (cfg.nodes < 1)
+        cfg.nodes = 1;
+      if (cfg.fleet < 1)
+        cfg.fleet = 64;
       break;
     default:
       return ARGP_ERR_UNKNOWN;

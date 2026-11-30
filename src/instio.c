@@ -16,6 +16,7 @@
  */
 
 #include "instio.h"
+#include "contract.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -31,6 +32,8 @@ orc_instio_open (struct orc_instio *io, const char *spec,
 {
   memset (io, 0, sizeof *io);
   io->mount = mount;
+  io->nodes = 1;
+  io->fleet = ORC_MAX_INSTANCES;
 
   if (spec == NULL)
     spec = "node:/llm";
@@ -271,4 +274,47 @@ orc_inst_end (struct orc_inst *inst)
   /* Phase 1 leaves the instances mounted for the next run; the
    * supervisor of phase 2 decides when to stop them. */
   (void) inst;
+}
+
+void
+orc_instio_set_nodes (struct orc_instio *io, int nodes)
+{
+  if (nodes < 1)
+    nodes = 1;
+  if (nodes > ORC_MAX_INSTANCES)
+    nodes = ORC_MAX_INSTANCES;
+  io->nodes = nodes;
+}
+
+int
+orc_inst_node_of (const struct orc_instio *io, int id)
+{
+  int per_node;
+
+  if (id < 1)
+    return 0;
+  if (io->nodes <= 1)
+    return 0;
+  per_node = ORC_MAX_INSTANCES / io->nodes;
+  if (per_node < 1)
+    per_node = 1;
+  return (id - 1) / per_node;
+}
+
+void
+orc_instio_set_fleet (struct orc_instio *io, int fleet)
+{
+  if (fleet < 1)
+    fleet = 1;
+  if (fleet > ORC_MAX_INSTANCES)
+    fleet = ORC_MAX_INSTANCES;
+  io->fleet = fleet;
+}
+
+int
+orc_instio_per_node (const struct orc_instio *io)
+{
+  int per_node = io->fleet / (io->nodes > 0 ? io->nodes : 1);
+
+  return per_node < 1 ? 1 : per_node;
 }

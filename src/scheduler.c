@@ -79,6 +79,13 @@ orc_scheduler_run (struct orc_instio *io, struct orc_storage *st,
       return -1;
     }
 
+  /* Phase 4.1 — multi-node placement: instance k of the run is placed
+   * round-robin over the io->nodes logical nodes, so a run of N
+   * instances spreads evenly instead of filling one node first.
+   * The owning node is recorded per instance for health/metrics. */
+  int nodes = io->nodes > 0 ? io->nodes : 1;
+  int per_node = orc_instio_per_node (io);
+
   for (int i = 0; i < desc->instances; i++)
     {
       struct orc_inst_out *o = &res->inst[i];
@@ -87,12 +94,16 @@ orc_scheduler_run (struct orc_instio *io, struct orc_storage *st,
       int n_out = -1;
       bool ok = false;
       const char *incident_kind = NULL;
+      int node = i % nodes;
+      int id = node * per_node + i / nodes + 1;
 
       strcpy (o->topology, topology);
+      o->id = id;
+      o->node = node;
 
       /* Supervisor (PLAN phase 2): one restart per failed instance,
        * each failure persisted in the incidents table. */
-      ok = try_instance (io, i + 1, topology, input_line, text,
+      ok = try_instance (io, id, topology, input_line, text,
                          sizeof text, out, &n_out);
       if (!ok)
         {
@@ -102,7 +113,7 @@ orc_scheduler_run (struct orc_instio *io, struct orc_storage *st,
           inc.instance_id = 0;
           inc.kind = "crash";
           orc_storage_write_incident (st, &inc, NULL);
-          ok = try_instance (io, i + 1, topology, input_line, text,
+          ok = try_instance (io, id, topology, input_line, text,
                              sizeof text, out, &n_out);
           if (!ok)
             incident_kind = "restart";

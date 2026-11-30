@@ -100,6 +100,24 @@ OUT=$(run '{"command": "result"}')
 printf '%s' "$OUT" | grep -q '{"empty": true}' \
     || fail "a fresh session has no result yet"
 
+# --- 2b. Phase 4.1: multi-node placement (--nodes 4) ------------------
+WORK4=$(mktemp -d /tmp/orc-nodes-XXXXXX)
+for i in $(seq 1 64); do
+    printf 'Output:\n[0]: 0.9\n[1]: 0.8\n' > "$WORK4/llm$i.out"
+done
+L5=$(printf '%s\n%s\n' \
+    '{"instances": 8, "topologies": ["2,4,1"], "input": [0.5, 0.3], "aggregate": "mean"}' \
+    '{"command": "status"}' \
+    | "$BINARY" --instances "dir:$WORK4" --storage mem --nodes 4 \
+    | tail -1)
+printf '%s' "$L5" | grep -q '"nodes": 4' \
+    || fail "status must report nodes: 4"
+printf '%s' "$L5" | grep -q '"placement": \[2,2,2,2\]' \
+    || fail "8 instances over 4 nodes must place 2 per node: $L5"
+printf '%s' "$L5" | grep -q '"id": 17, "node": 1' \
+    || fail "instance ids must be spread over nodes (id 17 on node 1)"
+rm -rf "$WORK4"
+
 # --- 3. The instances received the contract's lines ----------------
 for i in 1 2 3; do
     grep -q '^2,4,1$' "$WORK/llm$i.in" \
