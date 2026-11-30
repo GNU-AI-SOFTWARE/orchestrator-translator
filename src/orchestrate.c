@@ -59,6 +59,14 @@ static struct
     struct orc_aggregate agg;       /* valid when run_state == RUN_DONE */
     int n_ok;
 
+    /* Self-learning loop (autolearn): when enabled, every run whose
+     * aggregate confidence reaches the threshold is archived into
+     * training_data as an "autolearn://run-N" example (idempotent by
+     * SHA-256), ready for /entrainement --from-feedback. */
+    bool autolearn;
+    double autolearn_threshold;
+    long long autolearn_count;      /* examples archived so far */
+
     /* Response slot */
     char slot[ORC_MAX_RESPONSE];
     size_t slot_len;
@@ -229,6 +237,9 @@ static void persist_scored_instances (long long run_id,
                                       const struct orc_aggregate *agg);
 static void update_aggregator_state (const struct orc_sched_result *sched,
                                      const struct orc_aggregate *agg);
+static void autolearn_feedback (long long run_id,
+                                const struct orc_descriptor *desc,
+                                const struct orc_aggregate *agg);
 static void resolve_auto_topologies (struct orc_descriptor *desc);
 
 static void *
@@ -280,7 +291,12 @@ run_worker (void *arg)
      * update the learned aggregation weights. */
     persist_scored_instances (run_id, &desc, &sched, agg_ok ? &agg : NULL);
     if (agg_ok)
-      update_aggregator_state (&sched, &agg);
+      {
+        update_aggregator_state (&sched, &agg);
+        /* Self-learning loop: archive confident runs as training
+         * examples (no-op unless autolearn is enabled). */
+        autolearn_feedback (run_id, &desc, &agg);
+      }
   }
   return NULL;
 }
@@ -648,6 +664,69 @@ persist_scored_instances (long long run_id,
                   : 0;
       (void) orc_storage_write_instance (eng.storage, &row, &id);
     }
+}
+
+/* autolearn_feedback — the self-learning loop: when autolearn is on
+ * and the aggregate confidence reaches the threshold, archive the
+ * (input, output) pair of the run into training_data as an
+ * "autolearn://run-N" example.  The SHA-256 checksum makes the write
+ * idempotent: replaying the same run never duplicates the example.
+ * The archived examples are re-ingested by /entrainement
+ * --from-feedback (phase B4), closing the loop run → score →
+ * training data → model. */
+static void
+autolearn_feedback (long long run_id, const struct orc_descriptor *desc,
+                    const struct orc_aggregate *agg)
+{
+  bool enabled;
+  double threshold;
+  char content[8192];
+  char url[64];
+  char sum[65];
+  struct orc_training_row row;
+  long long id = 0;
+  size_t off = 0;
+
+  pthread_mutex_lock (&eng.lock);
+  enabled = eng.autolearn;
+  threshold = eng.autolearn_threshold;
+  pthread_mutex_unlock (&eng.lock);
+
+  if (!enabled || agg->confidence < threshold)
+    return;
+
+  off += (size_t) snprintf (content + off, sizeof content - off,
+                            "{\"input\": [");
+  for (int i = 0; i < desc->n_input && off < sizeof content - 32; i++)
+    off += (size_t) snprintf (content + off, sizeof content - off, "%s%.6g",
+                              i > 0 ? ", " : "", desc->input[i]);
+  off += (size_t) snprintf (content + off, sizeof content - off,
+                            "], \"output\": [");
+  for (int i = 0; i < agg->n && off < sizeof content - 32; i++)
+    off += (size_t) snprintf (content + off, sizeof content - off, "%s%.6g",
+                              i > 0 ? ", " : "", agg->out[i]);
+  /* The checksum covers ONLY the (input, output) pair: run_id and
+   * confidence are metadata, so re-running the same task dedups. */
+  {
+    size_t klen = off + (size_t) snprintf (content + off,
+                                           sizeof content - off, "]");
+    orc_sha256_hex (content, klen, sum);
+    snprintf (content + off, sizeof content - off,
+              "], \"run_id\": %lld, \"confidence\": %.3f}",
+              run_id, agg->confidence);
+  }
+  snprintf (url, sizeof url, "autolearn://run-%lld", run_id);
+  row.source_url = url;
+  row.http_status = 0;
+  row.content = content;
+  row.checksum = sum;
+  if (orc_storage_write_training (eng.storage, &row, &id) == ORC_ST_OK)
+    {
+      pthread_mutex_lock (&eng.lock);
+      eng.autolearn_count++;
+      pthread_mutex_unlock (&eng.lock);
+    }
+  /* DUPLICATE: the same run was already archived — nothing to do. */
 }
 
 /* update_aggregator_state — after each run, EMA of the mean score per
@@ -1182,6 +1261,16 @@ do_replay (long long run_id)
                                        ORC_INVALID_JSON, NULL));
       return;
     }
+  /* A stored "topologies": "auto" descriptor must be resolved again
+   * against the learned weights before the replay runs. */
+  if (req2.desc.auto_topologies)
+    resolve_auto_topologies (&req2.desc);
+  if (req2.desc.n_topologies == 0)
+    {
+      slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                       ORC_INVALID_VALUE, "topologies"));
+      return;
+    }
 
   /* One run at a time: replay while a run is live would fight over
    * the instances. */
@@ -1398,8 +1487,32 @@ do_watch (void)
 
   w = snprintf (eng.slot, sizeof eng.slot,
                 "{\"command\": \"watch\", \"run\": %s, "
+                "\"autolearn\": {\"enabled\": %s, \"threshold\": %.3f, "
+                "\"archived\": %lld}, "
                 "\"incidents\": [%s], \"runs\": [%s]}",
-                cur, inc, runs);
+                cur, eng.autolearn ? "true" : "false",
+                eng.autolearn_threshold, eng.autolearn_count, inc, runs);
+  eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
+}
+
+/* do_autolearn — configure the self-learning loop:
+ * {"command": "autolearn"}            → report current settings
+ * {"command": "autolearn", "enabled": true, "threshold": 0.9} */
+static void
+do_autolearn (const struct orc_request *req)
+{
+  int w;
+
+  /* caller holds eng.lock */
+  if (req->autolearn_set)
+    eng.autolearn = req->autolearn_enabled;
+  if (req->has_threshold)
+    eng.autolearn_threshold = req->threshold;
+  w = snprintf (eng.slot, sizeof eng.slot,
+                "{\"autolearn\": {\"enabled\": %s, \"threshold\": %.3f, "
+                "\"archived\": %lld}}",
+                eng.autolearn ? "true" : "false",
+                eng.autolearn_threshold, eng.autolearn_count);
   eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
 }
 
@@ -1424,6 +1537,9 @@ orc_engine_init (const struct orc_config *cfg)
   eng.valid = true;
   eng.has_run = false;
   eng.run_state = RUN_IDLE;
+  eng.autolearn = false;
+  eng.autolearn_threshold = 0.8;
+  eng.autolearn_count = 0;
   pthread_mutex_init (&eng.lock, NULL);
 
   build_status ();                           /* the idle slot */
@@ -1516,6 +1632,12 @@ orc_engine_process_line (const char *line, size_t len)
     case ORC_CMD_WATCH:
       pthread_mutex_lock (&eng.lock);
       do_watch ();
+      pthread_mutex_unlock (&eng.lock);
+      return 0;
+
+    case ORC_CMD_AUTOLEARN:
+      pthread_mutex_lock (&eng.lock);
+      do_autolearn (&req);
       pthread_mutex_unlock (&eng.lock);
       return 0;
 

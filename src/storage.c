@@ -157,6 +157,15 @@ mem_write_training (struct orc_storage *st, const struct orc_training_row *row,
 {
   struct orc_mem_state *m = &st->mem;
 
+  /* Anti-duplicate, as the db backend enforces via the UNIQUE
+   * checksum: the existing id is returned with ORC_ST_DUPLICATE. */
+  for (int i = 0; i < m->n_training; i++)
+    if (strcmp (m->training[i].checksum, row->checksum) == 0)
+      {
+        if (id != NULL)
+          *id = i + 1;
+        return ORC_ST_DUPLICATE;
+      }
   if (m->n_training >= 256)
     return ORC_ST_INVALID;
   snprintf (m->training[m->n_training].source_url,
@@ -259,6 +268,31 @@ mem_select (struct orc_storage *st, const char *table,
                               m->aggregator[i].topology,
                               m->aggregator[i].weight,
                               m->aggregator[i].version);
+
+            if (w < 0 || (size_t) w >= cap - len)
+              break;
+            len += (size_t) w;
+            n++;
+          }
+        }
+    }
+  else if (strcmp (table, "training_data") == 0)
+    {
+      for (int i = 0; i < m->n_training && n < limit; i++)
+        {
+          char idbuf[24];
+
+          snprintf (idbuf, sizeof idbuf, "%d", i + 1);
+          if (where_col != NULL && strcmp (where_col, "source_url") == 0
+              && strcmp (where_val, m->training[i].source_url) != 0)
+            continue;
+          {
+            int w = snprintf (out + len, cap - len,
+                              "%s{\"id\": %s, \"source_url\": \"%s\", "
+                              "\"checksum\": \"%s\"}",
+                              n > 0 ? "," : "", idbuf,
+                              m->training[i].source_url,
+                              m->training[i].checksum);
 
             if (w < 0 || (size_t) w >= cap - len)
               break;

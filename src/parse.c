@@ -130,6 +130,8 @@ orc_parse (const char *line, size_t len,
             req->command = ORC_CMD_HISTORY;
           else if (strcmp (c, "watch") == 0)
             req->command = ORC_CMD_WATCH;
+          else if (strcmp (c, "autolearn") == 0)
+            req->command = ORC_CMD_AUTOLEARN;
           else
             {
               req->invalid = ORC_INVALID_VALUE;
@@ -158,6 +160,58 @@ orc_parse (const char *line, size_t len,
           memcpy (req->url, u, ulen);
           req->url[ulen] = '\0';
           have_url = true;
+        }
+      else if (strcmp (keybuf, "enabled") == 0)
+        {
+          /* autolearn: {"command": "autolearn", "enabled": true} */
+          size_t v0, v1;
+
+          if (skip_value (&sc, &v0, &v1) < 0)
+            {
+              req->invalid = ORC_INVALID_JSON;
+              return;
+            }
+          if (v1 - v0 == 4 && memcmp (sc.s + v0, "true", 4) == 0)
+            req->autolearn_enabled = true;
+          else if (v1 - v0 == 5 && memcmp (sc.s + v0, "false", 5) == 0)
+            req->autolearn_enabled = false;
+          else
+            {
+              req->invalid = ORC_INVALID_TYPE;
+              set_detail (req, "enabled");
+              return;
+            }
+          req->autolearn_set = true;
+        }
+      else if (strcmp (keybuf, "threshold") == 0)
+        {
+          size_t v0, v1;
+
+          if (skip_value (&sc, &v0, &v1) < 0)
+            {
+              req->invalid = ORC_INVALID_JSON;
+              return;
+            }
+          {
+            char numbuf[64];
+
+            if (v1 - v0 >= sizeof numbuf)
+              {
+                req->invalid = ORC_INVALID_TYPE;
+                set_detail (req, "threshold");
+                return;
+              }
+            memcpy (numbuf, sc.s + v0, v1 - v0);
+            numbuf[v1 - v0] = '\0';
+            req->threshold = strtod (numbuf, NULL);
+          }
+          if (!(req->threshold >= 0.0 && req->threshold <= 1.0))
+            {
+              req->invalid = ORC_INVALID_VALUE;
+              set_detail (req, "threshold");
+              return;
+            }
+          req->has_threshold = true;
         }
       else if (strcmp (keybuf, "run_id") == 0)
         {

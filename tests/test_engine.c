@@ -255,6 +255,67 @@ main (void)
   /* the learned weights rank 2,4,1 first (both runs used it most) */
   CHECK_STR (orc_engine_response (), "\"topology\": \"2,4,1\"");
 
+  /* 13. Self-learning loop (autolearn): off by default, nothing is
+   * archived even for a confident run. */
+  {
+    const struct orc_mem_state *mem =
+      orc_storage_mem_state (orc_engine_storage ());
+
+    CHECK (mem->n_training == 0);
+  }
+
+  /* 14. Enable autolearn with a low threshold: the next confident
+   * run is archived as an autolearn://run-N training example. */
+  process ("{\"command\": \"autolearn\", \"enabled\": true,"
+           " \"threshold\": 0.0}");
+  CHECK_STR (orc_engine_response (), "\"enabled\": true");
+  CHECK_STR (orc_engine_response (), "\"threshold\": 0.000");
+  snprintf (command, sizeof command,
+            "{\"instances\": 2, \"topologies\": [\"2,4,1\"],"
+            " \"input\": [0.5, 0.3], \"aggregate\": \"mean\"}");
+  process_run (command);
+  CHECK_STR (orc_engine_response (), "\"state\": \"done\"");
+  {
+    const struct orc_mem_state *mem =
+      orc_storage_mem_state (orc_engine_storage ());
+
+    CHECK (mem->n_training == 1);
+    CHECK_STR (mem->training[0].source_url, "autolearn://run-");
+    CHECK (strlen (mem->training[0].checksum) == 64);
+  }
+
+  /* 15. Idempotent: re-running the SAME task (same input, same
+   * output) archives nothing new — the checksum covers only the
+   * (input, output) pair, not the run_id. */
+  snprintf (command, sizeof command,
+            "{\"instances\": 2, \"topologies\": [\"2,4,1\"],"
+            " \"input\": [0.5, 0.3], \"aggregate\": \"mean\"}");
+  process_run (command);
+  {
+    const struct orc_mem_state *mem =
+      orc_storage_mem_state (orc_engine_storage ());
+
+    CHECK (mem->n_training == 1);
+  }
+  process ("{\"command\": \"watch\"}");
+  CHECK_STR (orc_engine_response (), "\"autolearn\": {");
+  CHECK_STR (orc_engine_response (), "\"enabled\": true");
+  CHECK_STR (orc_engine_response (), "\"archived\": 1");
+
+  /* 16. Boundary: threshold 1.0 is met by a full-agreement run
+   * (confidence 1.0, comparison is >=), so it archives too. */
+  process ("{\"command\": \"autolearn\", \"threshold\": 1.0}");
+  snprintf (command, sizeof command,
+            "{\"instances\": 2, \"topologies\": [\"2,4,1\"],"
+            " \"input\": [0.9, 0.1], \"aggregate\": \"mean\"}");
+  process_run (command);
+  {
+    const struct orc_mem_state *mem =
+      orc_storage_mem_state (orc_engine_storage ());
+
+    CHECK (mem->n_training == 2);   /* confidence 1.0 >= 1.0 */
+  }
+
   orc_engine_shutdown ();
   /* Leave the tree exactly as we found it (distcheck checks). */
   for (int i = 1; i <= 4; i++)

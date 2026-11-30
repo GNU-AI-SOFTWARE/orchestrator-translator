@@ -46,6 +46,8 @@ enum orc_command
     ORC_CMD_REPLAY,       /* {"command": "replay", "run_id": N} (A3) */
     ORC_CMD_HISTORY,      /* {"command": "history"} (A3)             */
     ORC_CMD_WATCH,        /* {"command": "watch"} (A4)               */
+    ORC_CMD_AUTOLEARN,    /* {"command": "autolearn", "enabled": b,  */
+                          /*  "threshold": x} (self-learning loop)   */
   };
 
 /* --- Readable reasons of the "invalid" response ----------------------- */
@@ -82,6 +84,11 @@ struct orc_request
     char url[2048];         /* fetch / fetch_run */
     bool input_optional;    /* fetch_run: input comes from the fetch */
     long long run_id;       /* replay */
+    /* autolearn (self-learning loop) */
+    bool autolearn_set;
+    bool autolearn_enabled;
+    bool has_threshold;
+    double threshold;
     /* When command is ORC_CMD_INVALID: */
     enum orc_invalid invalid;
     char invalid_detail[32];

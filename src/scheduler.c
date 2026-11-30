@@ -73,6 +73,12 @@ orc_scheduler_run (struct orc_instio *io, struct orc_storage *st,
       return -1;
     }
 
+  if (desc->n_topologies < 1)
+    {
+      errno = EINVAL;
+      return -1;
+    }
+
   for (int i = 0; i < desc->instances; i++)
     {
       struct orc_inst_out *o = &res->inst[i];
