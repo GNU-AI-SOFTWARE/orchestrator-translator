@@ -209,7 +209,12 @@ mem_select (struct orc_storage *st, const char *table,
                               m->runs[i].aggregate_strategy);
 
             if (w < 0 || (size_t) w >= cap - len)
-              break;
+              {
+                /* E5 fix: the buffer is full but the row still counts
+                 * (metrics must report the TOTAL, not what fits). */
+                n++;
+                continue;
+              }
             len += (size_t) w;
             n++;
           }
@@ -244,7 +249,12 @@ mem_select (struct orc_storage *st, const char *table,
                               m->instances[i].status);
 
             if (w < 0 || (size_t) w >= cap - len)
-              break;
+              {
+                /* E5 fix: the buffer is full but the row still counts
+                 * (metrics must report the TOTAL, not what fits). */
+                n++;
+                continue;
+              }
             len += (size_t) w;
             n++;
           }
@@ -270,7 +280,12 @@ mem_select (struct orc_storage *st, const char *table,
                               m->aggregator[i].version);
 
             if (w < 0 || (size_t) w >= cap - len)
-              break;
+              {
+                /* E5 fix: the buffer is full but the row still counts
+                 * (metrics must report the TOTAL, not what fits). */
+                n++;
+                continue;
+              }
             len += (size_t) w;
             n++;
           }
@@ -295,7 +310,12 @@ mem_select (struct orc_storage *st, const char *table,
                               m->training[i].checksum);
 
             if (w < 0 || (size_t) w >= cap - len)
-              break;
+              {
+                /* E5 fix: the buffer is full but the row still counts
+                 * (metrics must report the TOTAL, not what fits). */
+                n++;
+                continue;
+              }
             len += (size_t) w;
             n++;
           }
@@ -325,7 +345,12 @@ mem_select (struct orc_storage *st, const char *table,
                               m->incidents[i].kind);
 
             if (w < 0 || (size_t) w >= cap - len)
-              break;
+              {
+                /* E5 fix: the buffer is full but the row still counts
+                 * (metrics must report the TOTAL, not what fits). */
+                n++;
+                continue;
+              }
             len += (size_t) w;
             n++;
           }

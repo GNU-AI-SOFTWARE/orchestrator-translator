@@ -8,6 +8,7 @@
  * the JSON response. */
 
 #include "orchestrate.h"
+#include "storage.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -144,6 +145,38 @@ main (void)
          "metrics command accepted");
   CHECK_STR (orc_engine_response (), "gnuai_runs_total");
   CHECK_STR (orc_engine_response (), "# TYPE gnuai_runs_total counter");
+
+  /* E5 regression: select() must COUNT all matching rows even when
+   * the output buffer is too small to hold them (metrics totals). */
+  {
+    struct orc_storage *st = orc_engine_storage ();
+    char tiny[64];
+    long count = -1;
+    int written = 0;
+
+    for (int i = 0; i < 40; i++)
+      {
+        char url[64], sum[65];
+        struct orc_training_row row;
+        long long id = 0;
+
+        snprintf (url, sizeof url, "test://row-%d", i);
+        memset (sum, 'a' + (i % 26), sizeof sum - 1);
+        sum[64] = '\0';
+        row.source_url = url;
+        row.http_status = 200;
+        row.content = "x";
+        row.checksum = sum;
+        if (orc_storage_write_training (st, &row, &id) == ORC_ST_OK)
+          written++;
+      }
+    CHECK (orc_storage_select (st, "training_data", NULL, NULL, 1000,
+                              tiny, sizeof tiny, &count) == ORC_ST_OK
+           || count == written,
+           "select with tiny buffer still counts all rows");
+    CHECK (count == written,
+           "training_data count == rows written despite tiny cap");
+  }
 
   orc_engine_shutdown ();
   {
