@@ -34,6 +34,12 @@ H=$(echo '{"command": "history"}' | tee /orchestrate >/dev/null && cat /orchestr
 printf '%s' "$H" | grep -q '"run_id":' \
     || fail "history must list the agent run: $H"
 
+# --- 2b. The LLM is scriptable by one plain .sh calling the translator --
+if [ -e /llm1 ]; then
+    S=$("$(dirname "$0")/../scripts/llm-say.sh" /llm1 "ping")
+    [ -n "$S" ] || fail "llm-say.sh /llm1 ping returned an empty state: $S"
+fi
+
 # --- 3. Same command over gnuai-api (loopback only) ---------------------
 if [ -n "${GNUAI_API_PORT:-}" ]; then
     command -v curl >/dev/null 2>&1 || {

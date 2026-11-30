@@ -33,4 +33,4 @@ fuzz_orc_SOURCES = fuzz_orc.c
 fuzz_orc_LDADD = $(top_builddir)/src/liborchcore.a -lm
 
 EXTRA_DIST = test_cli.sh test_orchestrate.sh test_pg.sh fuzz.sh \
-        test_agent.sh test_agent_e2e.sh
+        test_agent.sh test_agent_e2e.sh llm-stub.sh
