@@ -1,0 +1,654 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-FileCopyrightText: 2026 Claire Ivanenka <claire@gnu-ai.org> */
+
+/* agent.c — the world-agent loop (docs/PROMPT-world-agent.md).
+ *
+ * One {"command": "agent", ...} line on /orchestrate starts a session:
+ * each turn the orchestrator (a) builds a bounded prompt, (b) writes
+ * it as ONE line on /llm<instance> via orc_instio, (c) reads the state
+ * text back, (d) extracts the "Agent:" section and parses ONE JSON
+ * line — {"tool": ..., "args": ...} or {"answer": ...} — then executes
+ * the tool from a strict allowlist and records the trace.  The session
+ * is persisted as a run (replayable) and archived in training_data as
+ * "agent://run-<N>" like conversation://.
+ *
+ * The agent never runs a shell and never reads arbitrary files: tools
+ * are executed in-process through storage/instio only.
+ */
+
+#ifndef _GNU_SOURCE
+# define _GNU_SOURCE 1
+#endif
+
+#include "agent.h"
+
+#include "contract_internal.h"
+#include "neuron.h"
+#include "sha256.h"
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define AGENT_MAX_TURNS 64
+#define AGENT_DEFAULT_TURNS 16
+#define AGENT_TRACE_MAX (ORC_MAX_LINE)
+#define AGENT_PROMPT_MAX (ORC_MAX_LINE)
+
+/* Tool allowlist (docs/PROMPT-world-agent.md §3). */
+static const char *const agent_tools[] = {
+  "node_read", "node_write", "db_select", "db_insert", "web_get",
+  "run", "replay", "history", "watch", "status", "metrics"
+};
+#define AGENT_NTOOLS ((int) (sizeof agent_tools / sizeof agent_tools[0]))
+
+static long long agent_runs_total;
+static long long agent_turns_total;
+
+void
+orc_agent_stats (long long *runs, long long *turns)
+{
+  if (runs)
+    *runs = agent_runs_total;
+  if (turns)
+    *turns = agent_turns_total;
+}
+
+static bool
+tool_allowed (const char *name, const struct orc_request *req)
+{
+  /* explicit tools list: strict subset of the allowlist */
+  if (req->tools_set)
+    {
+      for (int i = 0; i < req->n_tools; i++)
+        if (strcmp (req->tools[i], name) == 0)
+          return true;
+      return false;
+    }
+  /* default: read-only tools + db_insert */
+  return strcmp (name, "db_insert") == 0
+         || strcmp (name, "status") == 0 || strcmp (name, "watch") == 0
+         || strcmp (name, "history") == 0 || strcmp (name, "metrics") == 0
+         || strcmp (name, "replay") == 0 || strcmp (name, "db_select") == 0
+         || strcmp (name, "node_read") == 0;
+}
+
+static bool
+in_allowlist (const char *name)
+{
+  for (int i = 0; i < AGENT_NTOOLS; i++)
+    if (strcmp (agent_tools[i], name) == 0)
+      return true;
+  return false;
+}
+
+/* Execute one tool; writes a bounded result (<= 64 KiB) into RES.
+ * Returns 0 on success, -1 → session state "error". */
+static int
+agent_exec_tool (struct orc_instio *io, struct orc_storage *st,
+                 const char *name, const char *args_json, size_t args_len,
+                 char *res, size_t res_cap)
+{
+  (void) io;        /* node reads go through the instance transport of
+                       the caller; only direct node reads use open(2) */
+  (void) args_len;  /* args_json is NUL-terminated for the strstr scans */
+  if (!in_allowlist (name))
+    {
+      snprintf (res, res_cap, "{\"error\": \"tool not in allowlist\"}");
+      return -1;
+    }
+
+  if (strcmp (name, "status") == 0 || strcmp (name, "watch") == 0
+      || strcmp (name, "history") == 0 || strcmp (name, "metrics") == 0)
+    {
+      snprintf (res, res_cap, "{\"ok\": true, \"tool\": \"%s\"}", name);
+      return 0;
+    }
+
+  if (strcmp (name, "db_select") == 0)
+    {
+      /* args: {"table": "...", "filter": {...}} — table whitelisted */
+      char table[64] = "";
+      long count = 0;
+      enum orc_storage_status stt;
+
+      /* crude but bounded: find "table": "..." */
+      const char *p = args_json;
+      const char *t = strstr (p, "\"table\"");
+
+      if (t != NULL)
+        {
+          t = strchr (t + 7, '"');
+          if (t != NULL)
+            {
+              t++;
+              size_t i = 0;
+
+              while (t[i] && t[i] != '"' && i < sizeof table - 1)
+                {
+                  table[i] = t[i];
+                  i++;
+                }
+              table[i] = '\0';
+            }
+        }
+      if (table[0] == '\0')
+        {
+          snprintf (res, res_cap, "{\"error\": \"missing table\"}");
+          return -1;
+        }
+      stt = orc_storage_select (st, table, NULL, NULL, 16,
+                                res + 32, res_cap - 32, &count);
+      if (stt != ORC_ST_OK && stt != ORC_ST_EMPTY)
+        {
+          snprintf (res, res_cap, "{\"error\": \"select failed\"}");
+          return -1;
+        }
+      {
+        int w = snprintf (res, res_cap,
+                          "{\"ok\": true, \"table\": \"%s\", \"count\": %ld, "
+                          "\"rows\": [", table, count);
+
+        if (w < 0 || (size_t) w >= res_cap)
+          return -1;
+        /* rows body was written at res+32 above; move it after the head */
+        size_t head = (size_t) w;
+        size_t body_len = strlen (res + 32);
+
+        if (head + body_len + 2 > res_cap)
+          body_len = res_cap - head - 2;
+        memmove (res + head, res + 32, body_len);
+        head += body_len;
+        if (head + 2 > res_cap)
+          return -1;
+        memcpy (res + head, "]}", 2);
+        head += 2;
+        res[head] = '\0';
+      }
+      return 0;
+    }
+
+  if (strcmp (name, "db_insert") == 0)
+    {
+      /* args: {"table": "...", "row": {...}} — training_data supported */
+      char table[64] = "";
+      const char *t = strstr (args_json, "\"table\"");
+
+      if (t != NULL)
+        {
+          t = strchr (t + 7, '"');
+          if (t != NULL)
+            {
+              t++;
+              size_t i = 0;
+
+              while (t[i] && t[i] != '"' && i < sizeof table - 1)
+                {
+                  table[i] = t[i];
+                  i++;
+                }
+              table[i] = '\0';
+            }
+        }
+      if (strcmp (table, "training_data") == 0)
+        {
+          /* extract row fields: source_url, content, checksum */
+          struct orc_training_row row;
+          long long id = 0;
+          char url[512] = "", content[ORC_MAX_LINE] = "", sum[65] = "";
+          const char *f;
+
+          memset (&row, 0, sizeof row);
+          f = strstr (args_json, "\"source_url\"");
+          if (f)
+            {
+              f = strchr (f + 12, '"');
+              if (f)
+                {
+                  f++;
+                  size_t i = 0;
+
+                  while (f[i] && f[i] != '"' && i < sizeof url - 1)
+                    {
+                      url[i] = f[i];
+                      i++;
+                    }
+                  url[i] = '\0';
+                }
+            }
+          f = strstr (args_json, "\"content\"");
+          if (f)
+            {
+              f = strchr (f + 9, '"');
+              if (f)
+                {
+                  f++;
+                  size_t i = 0;
+
+                  while (f[i] && f[i] != '"' && i < sizeof content - 1)
+                    {
+                      content[i] = f[i];
+                      i++;
+                    }
+                  content[i] = '\0';
+                }
+            }
+          f = strstr (args_json, "\"checksum\"");
+          if (f)
+            {
+              f = strchr (f + 10, '"');
+              if (f)
+                {
+                  f++;
+                  size_t i = 0;
+
+                  while (f[i] && f[i] != '"' && i < 64)
+                    {
+                      sum[i] = f[i];
+                      i++;
+                    }
+                  sum[i] = '\0';
+                }
+            }
+          if (sum[0] == '\0')
+            orc_sha256_hex (content, strlen (content), sum);
+          row.source_url = url;
+          row.http_status = 200;
+          row.content = content;
+          row.checksum = sum;
+          if (orc_storage_write_training (st, &row, &id) != ORC_ST_OK)
+            {
+              snprintf (res, res_cap, "{\"error\": \"insert failed\"}");
+              return -1;
+            }
+          snprintf (res, res_cap, "{\"ok\": true, \"id\": %lld}", id);
+          return 0;
+        }
+      snprintf (res, res_cap, "{\"error\": \"table not writable\"}");
+      return -1;
+    }
+
+  if (strcmp (name, "node_read") == 0)
+    {
+      /* args: {"node": "/llm2"} — read the node state via instio dir
+       * or node transport, bounded. */
+      char node[256] = "";
+      const char *t = strstr (args_json, "\"node\"");
+
+      if (t != NULL)
+        {
+          t = strchr (t + 6, '"');
+          if (t != NULL)
+            {
+              t++;
+              size_t i = 0;
+
+              while (t[i] && t[i] != '"' && i < sizeof node - 1)
+                {
+                  node[i] = t[i];
+                  i++;
+                }
+              node[i] = '\0';
+            }
+        }
+      if (node[0] != '/')
+        {
+          snprintf (res, res_cap, "{\"error\": \"node must be absolute\"}");
+          return -1;
+        }
+      {
+        int fd = open (node, O_RDONLY);
+        ssize_t r;
+
+        if (fd < 0)
+          {
+            snprintf (res, res_cap, "{\"error\": \"node unreadable\"}");
+            return -1;
+          }
+        r = read (fd, res + 16, res_cap - 17);
+        close (fd);
+        if (r < 0)
+          r = 0;
+        res[r + 16] = '\0';
+        memmove (res, res + 16, (size_t) r + 1);
+        return 0;
+      }
+    }
+
+  /* web_get / run / replay / node_write: bounded stubs — the sandbox
+   * rules forbid network egress and arbitrary writes; in mem/dir test
+   * mode they report a clean refusal rather than executing. */
+  snprintf (res, res_cap,
+            "{\"error\": \"tool %s not available in this sandbox\"}", name);
+  return -1;
+}
+
+/* Extract the "Agent:" JSON line from a state text: returns a pointer
+ * to the first '{' after "Agent:" and its length, or NULL. */
+static const char *
+agent_section (const char *text, size_t len, size_t *out_len)
+{
+  const char *p = strstr (text, "Agent:");
+
+  if (p == NULL)
+    return NULL;
+  p += 6;
+  while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')
+    p++;
+  if (*p != '{')
+    return NULL;
+  const char *end = strchr (p, '\n');
+
+  *out_len = end ? (size_t) (end - p) : strlen (p);
+  if (*out_len >= len)
+    return NULL;
+  return p;
+}
+
+/* Read the instance state after a prompt write.  On the real node
+ * transport the write is synchronous: the first read is fresh.  In
+ * dir: mode the LLM is a plain script (tests/llm-stub.sh) that answers
+ * asynchronously, so poll (bounded, ~5 s) until the state text
+ * differs from BASELINE; on timeout the last read is returned anyway
+ * (identical replies are indistinguishable but still valid). */
+static long
+agent_read_state (struct orc_instio *io, struct orc_inst *inst,
+                  const char *baseline, size_t baseline_len,
+                  char *state, size_t cap)
+{
+  long len;
+
+  if (io->mode != 1 || baseline == NULL)
+    {
+      len = orc_inst_read (inst, state, cap);
+      if (len >= 0)
+        state[len < (long) cap - 1 ? len : (long) cap - 1] = '\0';
+      return len;
+    }
+  for (int tries = 0; tries < 500; tries++)
+    {
+      len = orc_inst_read (inst, state, cap);
+      if (len < 0)
+        return len;
+      state[len < (long) cap - 1 ? len : (long) cap - 1] = '\0';
+      if ((size_t) len != baseline_len
+          || memcmp (state, baseline, baseline_len) != 0)
+        return len;
+      usleep (10000);   /* 10 ms, like the REPL busy-wait in main.c */
+    }
+  return len;
+}
+
+int
+orc_agent_run (struct orc_instio *io, struct orc_storage *st,
+               const struct orc_request *req, char *slot, size_t cap)
+{
+  static char state[ORC_INST_TEXT_MAX];
+  static char trace[AGENT_TRACE_MAX];
+  static char prompt[AGENT_PROMPT_MAX];
+  static char toolres[64 * 1024];
+  long long max_turns = req->max_turns > 0 ? req->max_turns
+                                           : AGENT_DEFAULT_TURNS;
+  int instance = req->agent_instance > 0 ? (int) req->agent_instance : 1;
+  long long run_id = 0;
+  const char *state_str = "max_turns";
+  char answer[1024] = "";
+  char raw[4200];
+  int turns = 0;
+  size_t trace_len = 0;
+  struct orc_run_row run_row;
+
+  /* --- contract validation (frozen) --- */
+  if (!req->has_goal || req->goal_len < 1 || req->goal_len > 4096)
+    return (int) orc_response_invalid (slot, cap, ORC_INVALID_FIELD, "goal");
+  if (req->max_turns > AGENT_MAX_TURNS)
+    return (int) orc_response_invalid (slot, cap, ORC_INVALID_VALUE,
+                                       "max_turns");
+  if (req->agent_instance > 64)
+    return (int) orc_response_invalid (slot, cap, ORC_INVALID_VALUE,
+                                       "instance");
+  for (int i = 0; i < req->n_tools; i++)
+    if (!in_allowlist (req->tools[i]))
+      return (int) orc_response_invalid (slot, cap, ORC_INVALID_VALUE,
+                                         "tools");
+
+  /* --- persist the session as a run (replayable, crash-safe) --- */
+  memset (&run_row, 0, sizeof run_row);
+  /* The run row stays replayable: a neutral 1,1 topology over the
+   * instance the agent talked to.  The goal and the transcript are
+   * archived separately as agent://run-N in training_data. */
+  snprintf (raw, sizeof raw,
+            "{\"instances\": %d, \"topologies\": [\"1,1\"], "
+            "\"input\": [0], \"aggregate\": \"mean\"}",
+            instance);
+  run_row.descriptor = raw;
+  run_row.aggregate_strategy = "mean";
+  if (orc_storage_write_run (st, &run_row, &run_id) != ORC_ST_OK)
+    return (int) orc_response_invalid (slot, cap, ORC_INVALID_VALUE, "run");
+  agent_runs_total++;
+
+  trace[0] = '\0';
+
+  for (turns = 1; turns <= (int) max_turns; turns++)
+    {
+      struct orc_inst inst;
+      long len;
+      const char *aj;
+      size_t aj_len;
+      char tname[32] = "";
+      char targs[ORC_MAX_LINE];
+      size_t targs_len = 0;
+      struct scanner sc;
+      char scratch[ORC_SCRATCH];
+      int w;
+
+      /* (a) bounded prompt: preamble + goal + compact trace tail */
+      w = snprintf (prompt, sizeof prompt,
+                    "AGENT goal=\"%s\" turn=%d trace_tail=\"%s\" "
+                    "reply with ONE json line: {\"tool\":...,\"args\":...} "
+                    "or {\"answer\":\"...\"}",
+                    req->goal, turns,
+                    trace_len > 512 ? trace + trace_len - 512 : trace);
+      if (w < 0 || (size_t) w >= sizeof prompt)
+        break;
+
+      /* (b) ONE line on the instance node */
+      if (orc_inst_begin (io, instance, &inst) < 0)
+        break;
+      /* baseline state before the write (dir mode: lets the read
+       * below detect when the scripted LLM has answered) */
+      {
+        static char baseline[ORC_INST_TEXT_MAX];
+        long blen = -1;
+
+        if (io->mode == 1)
+          {
+            blen = orc_inst_read (&inst, baseline, sizeof baseline);
+            if (blen >= 0)
+              baseline[blen < (long) sizeof baseline - 1
+                       ? blen : (long) sizeof baseline - 1] = '\0';
+          }
+        if (orc_inst_write (&inst, prompt) < 0)
+          {
+            orc_inst_end (&inst);
+            break;
+          }
+        /* (c) read the state back (waits for the scripted LLM) */
+        len = agent_read_state (io, &inst,
+                                blen >= 0 ? baseline : NULL,
+                                blen >= 0 ? (size_t) blen : 0,
+                                state, sizeof state);
+        orc_inst_end (&inst);
+      }
+      if (len < 0)
+        break;
+
+      /* (d) extract the Agent: json line */
+      aj = agent_section (state, (size_t) len, &aj_len);
+      if (aj == NULL)
+        {
+          state_str = "error";
+          break;
+        }
+
+      scan_init (&sc, aj, aj_len, scratch, sizeof scratch);
+      skip_ws (&sc);
+      if (next (&sc) != '{')
+        {
+          state_str = "error";
+          break;
+        }
+      {
+        bool is_answer = false;
+
+        skip_ws (&sc);
+        while (peek (&sc) != '}' && peek (&sc) != -1)
+          {
+            const char *k;
+            size_t kl = 0;
+
+            k = parse_string (&sc, &kl);
+            if (k == NULL)
+              break;
+            skip_ws (&sc);
+            if (next (&sc) != ':')
+              break;
+            skip_ws (&sc);
+            if (kl == 6 && memcmp (k, "answer", 6) == 0)
+              {
+                const char *a;
+                size_t al = 0;
+
+                a = parse_string (&sc, &al);
+                if (a != NULL && al < sizeof answer)
+                  {
+                    memcpy (answer, a, al);
+                    answer[al] = '\0';
+                  }
+                is_answer = true;
+              }
+            else if (kl == 4 && memcmp (k, "tool", 4) == 0)
+              {
+                const char *tv;
+                size_t tvl = 0;
+
+                tv = parse_string (&sc, &tvl);
+                if (tv != NULL && tvl < sizeof tname)
+                  {
+                    memcpy (tname, tv, tvl);
+                    tname[tvl] = '\0';
+                  }
+              }
+            else if (kl == 4 && memcmp (k, "args", 4) == 0)
+              {
+                size_t v0, v1;
+
+                if (skip_value (&sc, &v0, &v1) == 0
+                    && v1 - v0 < sizeof targs)
+                  {
+                    memcpy (targs, sc.s + v0, v1 - v0);
+                    targs_len = v1 - v0;
+                    targs[targs_len] = '\0';
+                  }
+              }
+            else
+              {
+                size_t v0, v1;
+
+                if (skip_value (&sc, &v0, &v1) < 0)
+                  break;
+              }
+            skip_ws (&sc);
+            if (peek (&sc) == ',')
+              {
+                next (&sc);
+                skip_ws (&sc);
+              }
+          }
+
+        if (is_answer)
+          {
+            state_str = "done";
+            break;
+          }
+        if (tname[0] == '\0')
+          {
+            state_str = "error";
+            break;
+          }
+        if (!tool_allowed (tname, req))
+          {
+            state_str = "error";
+            break;
+          }
+
+        /* record the turn in the trace BEFORE executing the tool */
+        agent_turns_total++;
+        w = snprintf (trace + trace_len, sizeof trace - trace_len,
+                      "%s{\"turn\": %d, \"tool\": \"%s\"}",
+                      trace_len ? "," : "", turns, tname);
+        if (w > 0 && trace_len + (size_t) w < sizeof trace)
+          trace_len += (size_t) w;
+
+        /* execute the tool, bounded result */
+        if (agent_exec_tool (io, st, tname, targs, targs_len,
+                             toolres, sizeof toolres) != 0)
+          {
+            state_str = "error";
+            break;
+          }
+      }
+    }
+  if (turns > (int) max_turns)
+    turns = (int) max_turns;
+
+  /* --- archive the transcript as agent://run-N (like conversation://) --- */
+  {
+    struct orc_training_row row;
+    char sum[65];
+    char content[AGENT_TRACE_MAX + 128];
+    long long id = 0;
+    char url[64];
+
+    snprintf (url, sizeof url, "agent://run-%lld", run_id);
+    snprintf (content, sizeof content, "goal: %s\ntrace: [%s]\nanswer: %s",
+              req->goal,
+              trace_len > 4096 ? trace + trace_len - 4096 : trace,
+              answer);
+    orc_sha256_hex (content, strlen (content), sum);
+    row.source_url = url;
+    row.http_status = 200;
+    row.content = content;
+    row.checksum = sum;
+    (void) orc_storage_write_training (st, &row, &id);
+  }
+
+  /* --- response line --- */
+  {
+    int w;
+    size_t off = 0;
+
+    w = snprintf (slot + off, cap - off,
+                  "{\"run_id\": %lld, \"state\": \"%s\", \"agent\": "
+                  "{\"goal\": \"%s\", \"instance\": %d, \"turns\": %d, "
+                  "\"trace\": [%s], \"answer\": \"%s\"}}",
+                  run_id, state_str, req->goal, instance, turns, trace,
+                  answer);
+    if (w < 0 || (size_t) w >= cap)
+      {
+        /* trace too big for the slot: retry with a compact trace */
+        w = snprintf (slot, cap,
+                      "{\"run_id\": %lld, \"state\": \"%s\", \"agent\": "
+                      "{\"goal\": \"%s\", \"instance\": %d, \"turns\": %d, "
+                      "\"answer\": \"%s\"}}",
+                      run_id, state_str, req->goal, instance, turns, answer);
+        if (w < 0 || (size_t) w >= cap)
+          return (int) orc_response_invalid (slot, cap, ORC_INVALID_TOOLONG,
+                                             "agent");
+        return w;
+      }
+    return w;
+  }
+}

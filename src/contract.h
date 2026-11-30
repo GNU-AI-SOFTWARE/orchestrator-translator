@@ -51,6 +51,7 @@ enum orc_command
     ORC_CMD_CONVERSATION, /* {"command": "conversation", "rounds": N, */
     ORC_CMD_SHARD,        /* {"command": "shard", "model": ..., "shards": N, */
     ORC_CMD_METRICS,      /* {"command": "metrics"} (phase E5, Prometheus-style) */
+    ORC_CMD_AGENT,        /* {"command": "agent", "goal": ..., ...} (world agent) */
                           /*  + descriptor keys} : the instances     */
                           /*  talk to each other for N rounds, the    */
                           /*  transcript is archived in /db           */
@@ -101,6 +102,15 @@ struct orc_request
     long long shards;
     bool has_model;
     bool has_shards;
+    /* agent (world agent, docs/PROMPT-world-agent.md) */
+    char goal[4097];        /* 1..4096 chars, required */
+    size_t goal_len;
+    bool has_goal;
+    char tools[16][32];     /* allowlist subset, default read-only+db_insert */
+    int n_tools;
+    bool tools_set;
+    long long max_turns;    /* 0 = unset (default 16), 1..64 */
+    long long agent_instance; /* 0 = unset (default 1), >= 1 */
     /* When command is ORC_CMD_INVALID: */
     enum orc_invalid invalid;
     char invalid_detail[32];

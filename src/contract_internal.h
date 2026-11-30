@@ -25,6 +25,8 @@ struct scanner
 
 
 /* scanner.c */
+void scan_init (struct scanner *sc, const char *s, size_t len,
+                char *scratch, size_t scratch_cap);
 void fail (struct scanner *sc, int err);
 char *arena_take (struct scanner *sc, size_t n);
 void skip_ws (struct scanner *sc);

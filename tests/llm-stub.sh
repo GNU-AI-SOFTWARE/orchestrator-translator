@@ -25,9 +25,11 @@ replies=${3:-$dir}
 in="$dir/llm$inst.in"
 out="$dir/llm$inst.out"
 n=0
-[ -f "$dir/n" ] && n=$(cat "$dir/n" 2>/dev/null)
 
 while :; do
+    # re-read the counter each pass: the driver may reset it (and the
+    # .in file) between two agent sessions
+    [ -f "$dir/n" ] && n=$(cat "$dir/n" 2>/dev/null)
     if [ -f "$in" ]; then
         lines=$(wc -l < "$in" | tr -d ' ')
         if [ "$lines" -gt "$n" ]; then

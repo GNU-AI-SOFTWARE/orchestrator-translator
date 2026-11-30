@@ -138,6 +138,8 @@ orc_parse (const char *line, size_t len,
             req->command = ORC_CMD_SHARD;
           else if (strcmp (c, "metrics") == 0)
             req->command = ORC_CMD_METRICS;
+          else if (strcmp (c, "agent") == 0)
+            req->command = ORC_CMD_AGENT;
           else
             {
               req->invalid = ORC_INVALID_VALUE;
@@ -264,6 +266,118 @@ orc_parse (const char *line, size_t len,
             req->shards = atoll (numbuf);
           }
           req->has_shards = true;
+        }
+      else if (strcmp (keybuf, "goal") == 0)
+        {
+          /* agent: {"command": "agent", "goal": "..."} (1..4096 chars) */
+          const char *g;
+          size_t glen = 0;
+
+          g = parse_string (&sc, &glen);
+          if (g == NULL)
+            {
+              req->invalid = ORC_INVALID_JSON;
+              return;
+            }
+          if (glen >= sizeof req->goal)
+            {
+              req->invalid = ORC_INVALID_TOOLONG;
+              set_detail (req, "goal");
+              return;
+            }
+          memcpy (req->goal, g, glen);
+          req->goal[glen] = '\0';
+          req->goal_len = glen;
+          req->has_goal = true;
+        }
+      else if (strcmp (keybuf, "tools") == 0)
+        {
+          /* agent: "tools": ["db_insert", "status", ...] */
+          if (peek (&sc) != '[')
+            {
+              req->invalid = ORC_INVALID_TYPE;
+              set_detail (req, "tools");
+              return;
+            }
+          next (&sc);
+          skip_ws (&sc);
+          while (peek (&sc) != ']')
+            {
+              const char *t;
+              size_t tl = 0;
+
+              t = parse_string (&sc, &tl);
+              if (t == NULL)
+                {
+                  req->invalid = ORC_INVALID_JSON;
+                  return;
+                }
+              if (req->n_tools < 16 && tl < 32)
+                {
+                  memcpy (req->tools[req->n_tools], t, tl);
+                  req->tools[req->n_tools][tl] = '\0';
+                  req->n_tools++;
+                }
+              skip_ws (&sc);
+              if (peek (&sc) == ',')
+                {
+                  next (&sc);
+                  skip_ws (&sc);
+                }
+              else if (peek (&sc) != ']')
+                {
+                  req->invalid = ORC_INVALID_JSON;
+                  return;
+                }
+            }
+          next (&sc);                     /* consume ']' */
+          req->tools_set = true;
+        }
+      else if (strcmp (keybuf, "max_turns") == 0)
+        {
+          size_t v0, v1;
+
+          if (skip_value (&sc, &v0, &v1) < 0)
+            {
+              req->invalid = ORC_INVALID_JSON;
+              return;
+            }
+          {
+            char numbuf[24];
+
+            if (v1 - v0 >= sizeof numbuf)
+              {
+                req->invalid = ORC_INVALID_TYPE;
+                set_detail (req, "max_turns");
+                return;
+              }
+            memcpy (numbuf, sc.s + v0, v1 - v0);
+            numbuf[v1 - v0] = '\0';
+            req->max_turns = atoll (numbuf);
+          }
+        }
+      else if (strcmp (keybuf, "instance") == 0)
+        {
+          size_t v0, v1;
+
+          if (skip_value (&sc, &v0, &v1) < 0)
+            {
+              req->invalid = ORC_INVALID_JSON;
+              return;
+            }
+          {
+            char numbuf[24];
+
+            if (v1 - v0 >= sizeof numbuf)
+              {
+                req->invalid = ORC_INVALID_TYPE;
+                set_detail (req, "instance");
+                return;
+              }
+            memcpy (numbuf, sc.s + v0, v1 - v0);
+            numbuf[v1 - v0] = '\0';
+            req->agent_instance = atoll (numbuf);
+          }
         }
       else if (strcmp (keybuf, "rounds") == 0)
         {

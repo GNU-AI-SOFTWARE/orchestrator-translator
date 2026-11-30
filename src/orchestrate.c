@@ -31,6 +31,7 @@
 #include <unistd.h>
 
 #include "aggregator.h"
+#include "agent.h"
 #include "contract_internal.h"
 #include "scheduler.h"
 #include "neuron.h"
@@ -239,8 +240,6 @@ build_result (void)
  * instance row and each incident), aggregate, then publish the
  * final state and the result slot. */
 /* A3/A4 helpers, defined further down. */
-static void scan_init (struct scanner *sc, const char *s, size_t len,
-                       char *scratch, size_t scratch_cap);
 static void persist_scored_instances (long long run_id,
                                       const struct orc_descriptor *desc,
                                       const struct orc_sched_result *sched,
@@ -678,10 +677,6 @@ static char a3_scratch[256u * 1024u];
  *  Phase A4: scores, learned aggregation weights, auto topologies
  * ------------------------------------------------------------------- */
 
-/* scan_init is defined with the A3 block below. */
-static void scan_init (struct scanner *sc, const char *s, size_t len,
-                       char *scratch, size_t scratch_cap);
-
 /* cosine — cosine similarity of two vectors; the A4 instance score
  * is the agreement of one instance with the aggregate. */
 static double
@@ -1082,20 +1077,6 @@ resolve_auto_topologies (struct orc_descriptor *desc)
  *  Phase A3: replay and history (the read half of the storage layer)
  * ------------------------------------------------------------------- */
 
-/* scan_init — a scanner over a NUL-terminated buffer. */
-static void
-scan_init (struct scanner *sc, const char *s, size_t len,
-           char *scratch, size_t scratch_cap)
-{
-  memset (sc, 0, sizeof *sc);
-  sc->s = s;
-  sc->pos = 0;
-  sc->len = len;
-  sc->scratch = scratch;
-  sc->scratch_cap = scratch_cap;
-  sc->scratch_len = 0;
-}
-
 /* do_history — per-topology counters from run_instances. */
 static void
 do_history (void)
@@ -1211,7 +1192,8 @@ do_history (void)
     }
 
   w = snprintf (eng.slot, sizeof eng.slot,
-                "{\"command\": \"history\", \"topologies\": [");
+                "{\"command\": \"history\", \"run_id\": %lld, "
+                "\"topologies\": [", eng.run_id);
   if (w < 0 || (size_t) w >= sizeof eng.slot)
     {
       eng.slot_len = 0;
@@ -1638,6 +1620,17 @@ do_metrics (void)
   M ("# HELP gnuai_instances_online Instances of the last run\n"
      "# TYPE gnuai_instances_online gauge\n");
   M ("gnuai_instances_online %d\n", eng.n_instances);
+  {
+    long long aruns = 0, aturns = 0;
+
+    orc_agent_stats (&aruns, &aturns);
+    M ("# HELP gnuai_agent_runs_total World-agent sessions started\n"
+       "# TYPE gnuai_agent_runs_total counter\n");
+    M ("gnuai_agent_runs_total %lld\n", aruns);
+    M ("# HELP gnuai_agent_turns_total World-agent LLM turns executed\n"
+       "# TYPE gnuai_agent_turns_total counter\n");
+    M ("gnuai_agent_turns_total %lld\n", aturns);
+  }
 #undef M
   eng.slot_len = off;
 }
@@ -2138,6 +2131,25 @@ orc_engine_process_line (const char *line, size_t len)
       /* Runs synchronously like replay; the per-round runs are
        * persisted as they happen. */
       do_conversation (&req);
+      return 0;
+
+    case ORC_CMD_AGENT:
+      /* World-agent session (docs/PROMPT-world-agent.md): one
+       * synchronous loop over /llm<instance>, run persisted and
+       * archived.  Runs under the lock like status: it is a
+       * synchronous command path. */
+      pthread_mutex_lock (&eng.lock);
+      {
+        int w = orc_agent_run (&eng.io, eng.storage, &req,
+                               eng.slot, sizeof eng.slot);
+
+        if (w < 0)
+          slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                           ORC_INVALID_VALUE, "agent"));
+        else
+          eng.slot_len = (size_t) w;
+      }
+      pthread_mutex_unlock (&eng.lock);
       return 0;
 
     default:

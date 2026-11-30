@@ -65,7 +65,10 @@ One JSON line per `write`, one response line served by `read`
 - a task descriptor, bare or under `"run"` — executes a run
   (synchronous in phase 1);
 - `{"command": "status"}` — the trio JSON type 2;
-- `{"command": "result"}` — the trio JSON type 3.
+- `{"command": "result"}` — the trio JSON type 3;
+- `{"command": "agent", "goal": "...", ...}` — the world-agent loop
+  over `/llm<N>` (bounded tools, replayable run, transcript archived
+  as `agent://run-N`), see [docs/WORLD-AGENT.md](docs/WORLD-AGENT.md).
 
 Contract violations are answers (`{"invalid": "<reason>"}`), only
 the transport fails as `EIO`. The complete contract — descriptor

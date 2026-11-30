@@ -21,6 +21,20 @@
  *  Scanner (the same proven shape as the /db contract layer).
  * ------------------------------------------------------------------- */
 
+/* scan_init — a scanner over a NUL-terminated buffer. */
+void
+scan_init (struct scanner *sc, const char *s, size_t len,
+           char *scratch, size_t scratch_cap)
+{
+  memset (sc, 0, sizeof *sc);
+  sc->s = s;
+  sc->pos = 0;
+  sc->len = len;
+  sc->scratch = scratch;
+  sc->scratch_cap = scratch_cap;
+  sc->scratch_len = 0;
+}
+
 void
 fail (struct scanner *sc, int err)
 {

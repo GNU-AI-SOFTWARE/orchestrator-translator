@@ -24,6 +24,7 @@ liborchcore_a_SOURCES = \
     scheduler.c \
     aggregator.c \
     orchestrate.c \
+    agent.c \
     sha256.c \
     tokenize.c
 
@@ -37,6 +38,7 @@ noinst_HEADERS = \
     scheduler.h \
     aggregator.h \
     orchestrate.h \
+    agent.h \
     sha256.h \
     tokenize.h
 
