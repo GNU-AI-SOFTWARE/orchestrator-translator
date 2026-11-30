@@ -15,9 +15,9 @@ AM_CPPFLAGS = -I$(top_srcdir)/src
 AM_CFLAGS = $(C23_CFLAGS) -Wall -Wextra
 
 TESTS = test_contract test_engine test_shard test_cli.sh \
-        test_orchestrate.sh test_pg.sh
+        test_orchestrate.sh test_pg.sh fuzz.sh
 
-check_PROGRAMS = test_contract test_engine test_shard
+check_PROGRAMS = test_contract test_engine test_shard fuzz_orc
 
 test_contract_SOURCES = test_contract.c
 test_contract_LDADD = $(top_builddir)/src/liborchcore.a -lm
@@ -28,4 +28,7 @@ test_engine_LDADD = $(top_builddir)/src/liborchcore.a -lm
 test_shard_SOURCES = test_shard.c
 test_shard_LDADD = $(top_builddir)/src/liborchcore.a -lm
 
-EXTRA_DIST = test_cli.sh test_orchestrate.sh test_pg.sh
+fuzz_orc_SOURCES = fuzz_orc.c
+fuzz_orc_LDADD = $(top_builddir)/src/liborchcore.a -lm
+
+EXTRA_DIST = test_cli.sh test_orchestrate.sh test_pg.sh fuzz.sh
