@@ -136,6 +136,59 @@ case "$L2" in
     *'"invalid"'*) fail "replay of an agent run must not be invalid: $L2" ;;
 esac
 
+# --- 6b. Fleet vote: /llm1..3 answer, majority wins ----------------------
+for i in 1 2 3; do
+    : > "$WORK/llm$i.in"
+    printf 'Agent:\n{"answer": "idle"}\n' > "$WORK/llm$i.out"
+    echo 0 > "$WORK/n$i"
+    mkdir -p "$WORK/r$i"
+done
+"$HERE/llm-stub.sh" "$WORK" 1 "$WORK/r1" & P1=$!
+"$HERE/llm-stub.sh" "$WORK" 2 "$WORK/r2" & P2=$!
+"$HERE/llm-stub.sh" "$WORK" 3 "$WORK/r3" & P3=$!
+sleep 0.3
+printf 'Agent:\n{"answer": "pong"}\n' > "$WORK/r1/resp1"
+printf 'Agent:\n{"answer": "pong"}\n' > "$WORK/r2/resp1"
+printf 'Agent:\n{"answer": "WRONG"}\n' > "$WORK/r3/resp1"
+R=$(agent '{"command": "agent", "goal": "vote", "fleet": 3}')
+printf '%s' "$R" | grep -q '"state": "done"' || fail "fleet vote must end done: $R"
+printf '%s' "$R" | grep -q '"answer": "pong"' || fail "majority answer must win: $R"
+printf '%s' "$R" | grep -q '"votes": 2' || fail "winner must have 2 votes: $R"
+printf '%s' "$R" | grep -q '"fleet": 3' || fail "fleet must be reported: $R"
+kill $P1 $P2 $P3 2>/dev/null
+for i in 1 2 3; do rm -f "$WORK"/llm$i.in "$WORK"/llm$i.out "$WORK"/n$i; done
+reset_instance
+
+# --- 6c. node_write sandbox: only /tmp/gnuai-agent/ is writable ---------
+mkdir -p /tmp/gnuai-agent
+reset_instance
+printf 'Agent:\n{"tool": "node_write", "args": {"node": "/etc/passwd", "data": "x"}}\n' > "$WORK/resp1"
+R=$(agent '{"command": "agent", "goal": "write", "tools": ["node_write"]}')
+printf '%s' "$R" | grep -q '"state": "error"' \
+    || fail "node_write outside the sandbox must fail the turn: $R"
+reset_instance
+printf 'Agent:\n{"tool": "node_write", "args": {"node": "/tmp/gnuai-agent/note.txt", "data": "hello"}}\n' > "$WORK/resp1"
+printf 'Agent:\n{"answer": "written"}\n' > "$WORK/resp2"
+R=$(agent '{"command": "agent", "goal": "write", "tools": ["node_write"], "max_turns": 3}')
+printf '%s' "$R" | grep -q '"state": "done"' || fail "sandboxed node_write must work: $R"
+[ "$(cat /tmp/gnuai-agent/note.txt 2>/dev/null)" = "hello" ] \
+    || fail "node_write must have written the file"
+rm -f /tmp/gnuai-agent/note.txt
+
+# --- 6d. web_get: clean refusal without /web, real read with it ----------
+reset_instance
+printf 'Agent:\n{"tool": "web_get", "args": {"url": "http://example.org/"}}\n' > "$WORK/resp1"
+R=$(agent '{"command": "agent", "goal": "fetch", "tools": ["web_get"]}')
+if [ -e /web ]; then
+    # /web mounted (Hurd VM): the tool must answer, never crash
+    printf '%s' "$R" | grep -q '"state"' || fail "web_get with /web must answer: $R"
+else
+    printf '%s' "$R" | grep -q '"state": "error"' \
+        || fail "web_get without /web must fail the turn cleanly: $R"
+fi
+R=$(agent '{"command": "agent", "goal": "fetch"}')
+printf '%s' "$R" | grep -q '"state"' || fail "agent without web_get tool must still answer: $R"
+
 # --- 6. The LLM is scriptable by ONE plain .sh calling the translator ---
 # Directly, without the stub: write a line on the node, read its state.
 reset_instance

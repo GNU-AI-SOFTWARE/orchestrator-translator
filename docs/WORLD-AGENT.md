@@ -27,6 +27,10 @@ One JSON line on `/orchestrate`:
   `"shell"`) → `{"invalid": "value"}`.
 - `max_turns` — 1..64, default 16.  `max_turns > 64` → invalid.
 - `instance` — 1..64, default 1 (the `/llm<N>` the agent talks to).
+- `fleet` — world-agent v2: 1..64, default 1.  The prompt is written to
+  `/llm1..N`, every state is read back, and the **majority Agent: line
+  wins the turn** (exact match, tie → lowest instance id).  The
+  response reports `"fleet": N` and `"votes": <winner count>`.
 
 Response (one line):
 
@@ -52,8 +56,14 @@ exhausted) or `error` (transport/parse/tool failure).
    - `db_select` → whitelisted read of one table;
    - `node_read` → bounded read of an absolute node path;
    - `status`/`watch`/`history`/`metrics`/`replay` → ok stubs;
-   - `web_get`/`run`/`node_write` → clean sandbox refusal (no shell,
-     no network egress, no arbitrary writes — ever).
+   - `web_get` → reads `/web/<host>/<path>` through the httpfs
+     translator (http:// URLs only, bounded 60 KiB) — no direct
+     network egress from the orchestrator; clean error when `/web`
+     is not mounted;
+   - `node_write` → only under the `/tmp/gnuai-agent/` prefix
+     (0600), everything else is a clean refusal;
+   - `run`/`replay` → clean refusal (no re-entrant scheduling from
+     inside an agent loop).
 
 The session is persisted as a run row (replayable through
 `{"command": "replay", "run_id": N}`) and the transcript is archived

@@ -111,6 +111,8 @@ struct orc_request
     bool tools_set;
     long long max_turns;    /* 0 = unset (default 16), 1..64 */
     long long agent_instance; /* 0 = unset (default 1), >= 1 */
+    long long agent_fleet;    /* world-agent v2: 0 = unset (default 1),
+                                 1..ORC_MAX_INSTANCES /llm nodes vote */
     /* When command is ORC_CMD_INVALID: */
     enum orc_invalid invalid;
     char invalid_detail[32];

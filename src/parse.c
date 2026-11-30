@@ -379,6 +379,30 @@ orc_parse (const char *line, size_t len,
             req->agent_instance = atoll (numbuf);
           }
         }
+      else if (strcmp (keybuf, "fleet") == 0)
+        {
+          /* agent v2: "fleet": N — vote over /llm1..N (1..64) */
+          size_t v0, v1;
+
+          if (skip_value (&sc, &v0, &v1) < 0)
+            {
+              req->invalid = ORC_INVALID_JSON;
+              return;
+            }
+          {
+            char numbuf[24];
+
+            if (v1 - v0 >= sizeof numbuf)
+              {
+                req->invalid = ORC_INVALID_TYPE;
+                set_detail (req, "fleet");
+                return;
+              }
+            memcpy (numbuf, sc.s + v0, v1 - v0);
+            numbuf[v1 - v0] = '\0';
+            req->agent_fleet = atoll (numbuf);
+          }
+        }
       else if (strcmp (keybuf, "rounds") == 0)
         {
           /* conversation: {"command": "conversation", "rounds": N, ...} */

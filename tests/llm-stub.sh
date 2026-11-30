@@ -24,17 +24,21 @@ replies=${3:-$dir}
 
 in="$dir/llm$inst.in"
 out="$dir/llm$inst.out"
+# per-instance counter (n<inst>), falling back to the shared "n" for
+# single-instance drivers
+cnt="$dir/n$inst"
+[ -f "$cnt" ] || cnt="$dir/n"
 n=0
 
 while :; do
     # re-read the counter each pass: the driver may reset it (and the
     # .in file) between two agent sessions
-    [ -f "$dir/n" ] && n=$(cat "$dir/n" 2>/dev/null)
+    [ -f "$cnt" ] && n=$(cat "$cnt" 2>/dev/null)
     if [ -f "$in" ]; then
         lines=$(wc -l < "$in" | tr -d ' ')
         if [ "$lines" -gt "$n" ]; then
             n=$lines
-            echo "$n" > "$dir/n"
+            echo "$n" > "$cnt"
             if [ -f "$replies/resp$n" ]; then
                 cp "$replies/resp$n" "$out"
             fi
