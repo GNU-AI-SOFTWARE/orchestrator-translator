@@ -137,8 +137,13 @@ cat "$node"                               # read de l'état
   C'est exactement ce que fait `tests/llm-stub.sh`, UN fichier `.sh`
   autonome qui joue le LLM pour les tests — `test_agent.sh` ne fait que
   le lancer en arrière-plan.
+- Le **prompt système détaillé envoyé au LLM à chaque tour** (rôle,
+  monde des translators, contrat de sortie `{"tool": ...}` /
+  `{"answer": ...}`, schémas des outils, règles de sécurité, exemple de
+  session) est gelé dans **`prompts/world-agent.md`** — texte injecté tel
+  quel, suivi de `Objectif : <goal>` et de la trace JSON.
 - Conséquence pour l'agent : par tour, l'orchestrateur (a) construit le
-  prompt texte (préambule + `goal` + trace, borné à `ORC_MAX_LINE`),
+  prompt texte (préambule `prompts/world-agent.md` + `goal` + trace, borné à `ORC_MAX_LINE`),
   (b) l'écrit en UNE ligne sur `/llm<instance>` via `orc_instio`,
   (c) **poll** l'état du nœud jusqu'au changement (timeout 5 s) — ce poll
   est ce qui permet à n'importe quel simple `.sh` de remplacer le LLM,
