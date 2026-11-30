@@ -27,6 +27,8 @@ if [ "${1:-}" = "--stdin" ]; then
 else
     node=${1:?usage: gnuai.sh <node> '<commande JSON>'}
     shift
-    printf '%s\n' "$*" | tee "$node" >/dev/null
+    # NB: the translator nodes take O_APPEND writes only — a plain
+    # `>` / tee (O_TRUNC) answers EROFS on /orchestrate and /db.
+    printf '%s\n' "$*" >> "$node"
     cat "$node"
 fi
