@@ -301,6 +301,36 @@ mem_select (struct orc_storage *st, const char *table,
           }
         }
     }
+  else if (strcmp (table, "incidents") == 0)
+    {
+      for (int i = 0; i < m->n_incidents && n < limit; i++)
+        {
+          char idbuf[24];
+
+          snprintf (idbuf, sizeof idbuf, "%d", i + 1);
+          if (where_col != NULL && strcmp (where_col, "run_id") == 0)
+            {
+              char rid[24];
+
+              snprintf (rid, sizeof rid, "%lld", m->incidents[i].run_id);
+              if (strcmp (where_val, rid) != 0)
+                continue;
+            }
+          {
+            int w = snprintf (out + len, cap - len,
+                              "%s{\"id\": %s, \"run_id\": %lld, "
+                              "\"kind\": \"%s\"}",
+                              n > 0 ? "," : "", idbuf,
+                              m->incidents[i].run_id,
+                              m->incidents[i].kind);
+
+            if (w < 0 || (size_t) w >= cap - len)
+              break;
+            len += (size_t) w;
+            n++;
+          }
+        }
+    }
   else
     return ORC_ST_INVALID;
 

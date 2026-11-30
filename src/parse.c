@@ -136,6 +136,8 @@ orc_parse (const char *line, size_t len,
             req->command = ORC_CMD_CONVERSATION;
           else if (strcmp (c, "shard") == 0)
             req->command = ORC_CMD_SHARD;
+          else if (strcmp (c, "metrics") == 0)
+            req->command = ORC_CMD_METRICS;
           else
             {
               req->invalid = ORC_INVALID_VALUE;

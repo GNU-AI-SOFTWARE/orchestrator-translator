@@ -1497,6 +1497,73 @@ do_watch (void)
   eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
 }
 
+/* do_metrics — phase E5: Prometheus-style counters built from the
+ * storage layer (works for both the mem and the /db backends). */
+static long
+metrics_count (const char *table)
+{
+  static char scratch[64 * 1024];
+  long count = 0;
+
+  {
+    enum orc_storage_status st =
+      orc_storage_select (eng.storage, table, NULL, NULL, 4096,
+                          scratch, sizeof scratch, &count);
+
+    if (st == ORC_ST_OK || st == ORC_ST_EMPTY)
+      return count;
+    /* "models" exists only in the /db backend (phase B4/E2): the mem
+     * twin reports 0 rather than an error. */
+    if (strcmp (table, "models") == 0)
+      return 0;
+    return -1;
+  }
+}
+
+static void
+do_metrics (void)
+{
+  long runs = metrics_count ("runs");
+  long inst = metrics_count ("run_instances");
+  long inc = metrics_count ("incidents");
+  long agg = metrics_count ("aggregator_state");
+  long train = metrics_count ("training_data");
+  long models = metrics_count ("models");
+  int w;
+  size_t off = 0;
+
+#define M(...) do { \
+    w = snprintf (eng.slot + off, sizeof eng.slot - off, __VA_ARGS__); \
+    if (w < 0 || (size_t) w >= sizeof eng.slot - off) return; \
+    off += (size_t) w; } while (0)
+  M ("# HELP gnuai_runs_total Total runs submitted to the scheduler\n"
+     "# TYPE gnuai_runs_total counter\n");
+  M ("gnuai_runs_total %ld\n", runs);
+  M ("# HELP gnuai_run_instances_total Instance results recorded\n"
+     "# TYPE gnuai_run_instances_total counter\n");
+  M ("gnuai_run_instances_total %ld\n", inst);
+  M ("# HELP gnuai_incidents_total Incidents recorded\n"
+     "# TYPE gnuai_incidents_total counter\n");
+  M ("gnuai_incidents_total %ld\n", inc);
+  M ("# HELP gnuai_learned_weights_total Learned weight versions (A4)\n"
+     "# TYPE gnuai_learned_weights_total counter\n");
+  M ("gnuai_learned_weights_total %ld\n", agg);
+  M ("# HELP gnuai_training_records_total Training records in /db\n"
+     "# TYPE gnuai_training_records_total counter\n");
+  M ("gnuai_training_records_total %ld\n", train);
+  M ("# HELP gnuai_models_total Versioned models in /db\n"
+     "# TYPE gnuai_models_total counter\n");
+  M ("gnuai_models_total %ld\n", models);
+  M ("# HELP gnuai_current_run_id Current run id\n"
+     "# TYPE gnuai_current_run_id gauge\n");
+  M ("gnuai_current_run_id %lld\n", eng.run_id);
+  M ("# HELP gnuai_instances_online Instances of the last run\n"
+     "# TYPE gnuai_instances_online gauge\n");
+  M ("gnuai_instances_online %d\n", eng.n_instances);
+#undef M
+  eng.slot_len = off;
+}
+
 /* do_shard — phase E3: shard one .nn model over the /llm fleet.  The
  * model's computed layers 1..L-1 are split into N contiguous slices;
  * slice i runs on instance i+1 ("load <model>", "slice A:B", "input …"),
@@ -1975,6 +2042,12 @@ orc_engine_process_line (const char *line, size_t len)
     case ORC_CMD_AUTOLEARN:
       pthread_mutex_lock (&eng.lock);
       do_autolearn (&req);
+      pthread_mutex_unlock (&eng.lock);
+      return 0;
+
+    case ORC_CMD_METRICS:
+      pthread_mutex_lock (&eng.lock);
+      do_metrics ();
       pthread_mutex_unlock (&eng.lock);
       return 0;
 

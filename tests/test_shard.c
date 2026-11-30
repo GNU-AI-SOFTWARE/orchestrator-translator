@@ -138,6 +138,13 @@ main (void)
   CHECK_STR (orc_engine_response (), "\"invalid\"");
   CHECK_STR (orc_engine_response (), "\"model\"");
 
+  /* phase E5: Prometheus-style metrics from the storage layer */
+  CHECK (orc_engine_process_line ("{\"command\": \"metrics\"}",
+                                 strlen ("{\"command\": \"metrics\"}")) == 0,
+         "metrics command accepted");
+  CHECK_STR (orc_engine_response (), "gnuai_runs_total");
+  CHECK_STR (orc_engine_response (), "# TYPE gnuai_runs_total counter");
+
   orc_engine_shutdown ();
   {
     char cmd[600];

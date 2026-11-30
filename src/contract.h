@@ -50,6 +50,7 @@ enum orc_command
                           /*  "threshold": x} (self-learning loop)   */
     ORC_CMD_CONVERSATION, /* {"command": "conversation", "rounds": N, */
     ORC_CMD_SHARD,        /* {"command": "shard", "model": ..., "shards": N, */
+    ORC_CMD_METRICS,      /* {"command": "metrics"} (phase E5, Prometheus-style) */
                           /*  + descriptor keys} : the instances     */
                           /*  talk to each other for N rounds, the    */
                           /*  transcript is archived in /db           */
