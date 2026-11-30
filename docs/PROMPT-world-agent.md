@@ -45,9 +45,10 @@ Le world agent est codé **dans orchestrator-translator uniquement** :
 | `src/neuron.c/.h` | formats wire existants (`orc_neuron_input_line`, `orc_neuron_parse_outputs`) |
 | `src/storage.h`, `src/storage_db.c` | persistance de la session agent dans `/db` |
 | `src/scheduler.c/.h` | file FIFO existante : un `agent` soumis pendant un run actif est mis en file, jamais rejeté `busy` |
-| `scripts/llm-say.sh` | **nouveau** : le LLM scriptable par un simple `.sh` appelant le translator directement (voir §4) |
+| `scripts/gnuai.sh` | **nouveau** : script GNU AI directement depuis les commandes des translators (voir §5) |
+| `scripts/llm-say.sh` | **nouveau** : cas particulier `/llm<N>` de `gnuai.sh` (voir §4) |
 | `tests/llm-stub.sh` | **nouveau** : LLM scripté pour les tests, en UN simple fichier qui touche directement aux fichiers du nœud translator (voir §6) |
-| `tests/test_agent.sh`, `tests/test_agent_e2e.sh` | tests d'acceptation (voir §6) |
+| `tests/test_agent.sh`, `tests/test_agent_e2e.sh`, `tests/test_scriptable.sh` | tests d'acceptation (voir §6) |
 | `SPEC.md`, `README.md`, `PLAN.md` | documenter la commande et le contrat |
 
 **Interdit** : modifier les poids du modèle, lire le fichier `.nn`
@@ -149,13 +150,39 @@ cat "$node"                               # read de l'état
   logits) est le codec public de la phase 4 du neurone (`SPEC.md`
   neuron §2) ; le réécrire dans `src/agent.c` sans copier de code externe.
 
-## 5. « GNU AI scriptable »
+## 5. GNU AI scriptable directement depuis les commandes des translators
 
-- Hôte (vérification) : `echo '{"command": "agent", "goal": "..."}' | src/orchestrator-translator --instances dir:inst --storage mem`
-- Hurd : `echo '{"command": "agent", ...}' | tee /orchestrate` puis `cat /orchestrate`
-- LLM seul, scripté à la main : `scripts/llm-say.sh /llm1 "question"`
-- HTTP : `POST /agent` sur `gnuai-api` (httpfs-translator, même pattern que `POST /run`)
-- Démo : `scripts/agent-demo.sh` montre ces façons de script-er.
+C'est la propriété centrale : **tout le projet se pilote en écrivant une
+ligne de commande sur un nœud translator et en lisant la ligne de réponse**
+— depuis n'importe quel simple fichier `.sh`, sans API spéciale :
+
+| Nœud | Commande (une ligne écrite sur le nœud) | Réponse (read) |
+|---|---|---|
+| `/orchestrate` | descripteur de run, `{"command": "agent", "goal": ...}`, `status`, `result`, `history`, `metrics`, `replay`, … | trio JSON / ligne JSON |
+| `/db` | `{"table": ..., "row": ...}` ou `{"select": ...}` | `{"ok": true, "id": N}`, lignes JSON |
+| `/llm<N>` (+ `/input`) | ligne de commande / texte | état du neurone (`Output:`, `Agent:`) |
+| `/web/<url>` | aucun (GET implicite) | contenu ; `…/status` pour le code HTTP |
+| `/entrainement` | commandes du client `inference` | rapports d'entraînement |
+
+Un simple `.sh` suffit — `scripts/gnuai.sh` est le driver générique :
+
+```sh
+scripts/gnuai.sh /orchestrate '{"command": "status"}'
+scripts/gnuai.sh /orchestrate '{"command": "agent", "goal": "...", "max_turns": 8}'
+scripts/gnuai.sh /db '{"table": "training_data", "row": {"source_url": "...", "content": "...", "checksum": "..."}}'
+scripts/llm-say.sh /llm1 "question"        # cas particulier /llm<N>
+```
+
+(`gnuai.sh <node> '<commande>'` = `printf '%s\n' "$cmd" | tee "$node"` puis
+`cat "$node"` ; en mode vérification hôte : `echo '<commande>' | gnuai.sh
+--stdin src/orchestrator-translator --instances dir:inst --storage mem`.)
+
+Le **world agent n'est qu'une de ces commandes** : `{"command": "agent"}`
+sur `/orchestrate`, scriptable comme `status` ou un run. Côté HTTP,
+`POST /agent` sur `gnuai-api` (même pattern que `POST /run`). Démo :
+`scripts/agent-demo.sh`. Le test `tests/test_scriptable.sh` pilote toute
+la pile (run, status, result, history, metrics, replay, /llm) uniquement
+par commandes de nœuds, depuis un seul script `.sh`.
 
 ## 6. Tests à livrer / à faire passer (fournis dans cette PR)
 
@@ -174,15 +201,21 @@ cat "$node"                               # read de l'état
   n'est pas implémenté.
 - `tests/test_agent_e2e.sh` — VM Hurd QEMU (`GNUAI_VM_TEST=1` et
   `/orchestrate` monté, sinon skip 77) : commande via le nœud
-  `/orchestrate`, `history`, `POST /agent` (loopback), et
-  `scripts/llm-say.sh /llm1 "ping"` contre le vrai neurone monté.
-- `tests/Makefile.am` : enregistrer les scripts (`TESTS`, `EXTRA_DIST`).
+  `/orchestrate` (avec `scripts/gnuai.sh`), `history`, `POST /agent`
+  (loopback), et `scripts/llm-say.sh /llm1 "ping"` contre le vrai
+  neurone monté.
+- `tests/test_scriptable.sh` — **GNU AI scriptable directement depuis
+  les commandes des translators** : un seul script `.sh` pilote run,
+  status, result, history, metrics, replay sur `/orchestrate` et le
+  nœud `/llm<N>`, uniquement par « une ligne écrite, une ligne lue ».
+- `tests/Makefile.am` : enregistrer les scripts (`TESTS`, `EXTRA_DIST` :
+  `test_agent.sh`, `test_agent_e2e.sh`, `test_scriptable.sh`, `llm-stub.sh`).
 - `tests/fuzz.sh` : seeds `agent` (mutation du parser, 0 crash).
 - `make check` doit rester vert (tests existants + nouveaux).
 
 ## 7. Critères d'acceptation
 
-- [ ] `make check` vert sur hôte ; `tests/test_agent.sh` passe (plus de skip 77).
+- [ ] `make check` vert sur hôte ; `tests/test_agent.sh` passe (plus de skip 77) et `tests/test_scriptable.sh` passe (GNU AI piloté uniquement par commandes de translators, depuis un simple `.sh`).
 - [ ] E2E VM : `tests/test_agent_e2e.sh` passe avec `GNUAI_VM_TEST=1`, dont `llm-say.sh /llm1 "ping"`.
 - [ ] Le LLM est scriptable par un simple `.sh` appelant directement le translator (`scripts/llm-say.sh`, `tests/llm-stub.sh`) — démontré par les tests, sans démon côté orchestrateur.
 - [ ] Fuzz : 2000 mutations des commandes `agent`, 0 crash, rejets `invalid` propres.
