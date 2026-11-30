@@ -48,6 +48,7 @@ static struct
     /* Last run */
     bool has_run;
     long long run_id;
+    long long runs_rejected_busy;   /* E5: busy rejects, exposed in metrics */
     enum { RUN_IDLE = 0, RUN_RUNNING, RUN_DONE, RUN_FAILED } run_state;
     struct orc_descriptor pending;  /* descriptor of the running run */
     pthread_mutex_t lock;
@@ -320,6 +321,7 @@ submit_run (const struct orc_descriptor *desc)
     {
       /* One run at a time for now; the descriptor queue of
        * PLAN phase 2 is the next increment. */
+      eng.runs_rejected_busy++;
       w = snprintf (eng.slot, sizeof eng.slot,
                     "{\"busy\": true, \"run_id\": %lld, \"state\": \"running\"}",
                     eng.run_id);
@@ -1279,6 +1281,7 @@ do_replay (long long run_id)
   pthread_mutex_lock (&eng.lock);
   if (eng.has_run && eng.run_state == RUN_RUNNING)
     {
+      eng.runs_rejected_busy++;
       w = snprintf (eng.slot, sizeof eng.slot,
                     "{\"busy\": true, \"run_id\": %lld, "
                     "\"state\": \"running\"}", eng.run_id);
@@ -1539,6 +1542,9 @@ do_metrics (void)
   M ("# HELP gnuai_runs_total Total runs submitted to the scheduler\n"
      "# TYPE gnuai_runs_total counter\n");
   M ("gnuai_runs_total %ld\n", runs);
+  M ("# HELP gnuai_runs_rejected_busy_total Runs rejected while another was live\n"
+     "# TYPE gnuai_runs_rejected_busy_total counter\n");
+  M ("gnuai_runs_rejected_busy_total %lld\n", eng.runs_rejected_busy);
   M ("# HELP gnuai_run_instances_total Instance results recorded\n"
      "# TYPE gnuai_run_instances_total counter\n");
   M ("gnuai_run_instances_total %ld\n", inst);
