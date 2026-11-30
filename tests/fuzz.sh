@@ -25,6 +25,8 @@ cat > "$TMPD/seed" <<'EOF'
 {"command": "shard", "model": "/root/m.nn", "shards": 3, "run": {"instances": 1, "topologies": ["4,6,5,3"], "input": [0.1, 0.2], "aggregate": "mean"}}
 {"command": "metrics"}
 {"command": "fetch", "url": "https://example.org/x"}
+{"command": "agent", "goal": "store then answer", "tools": ["db_insert", "status"], "max_turns": 4, "instance": 1}
+{"command": "agent", "goal": "x", "tools": ["shell"], "max_turns": 999}
 EOF
 
 python3 - "$TMPD" "$ITERS" "$DRV" <<'PYEOF'
