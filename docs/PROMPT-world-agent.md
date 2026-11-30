@@ -1,10 +1,10 @@
 <!--
-SPDX-License-Identifier: AGPL-3.0-or-later
+SPDX-License-Identifier: GPL-3.0-or-later
 SPDX-FileCopyrightText: 2026 Claire Ivanenka <claire@gnu-ai.org>
 
 This file is part of the Orchestrator Translator and is free software:
 you can redistribute it and/or modify it under the terms of the GNU
-Affero General Public License as published by the Free Software Foundation,
+General Public License as published by the Free Software Foundation,
 either version 3 of the License, or (at your option) any later version.
 -->
 
@@ -24,9 +24,8 @@ either version 3 of the License, or (at your option) any later version.
   **mais aucune ligne de code de Mistral (ou d'aucun autre projet) ne
   doit être copiée**, même « réécrite ».
 - Tout fichier nouveau porte en en-tête :
-  `SPDX-License-Identifier: AGPL-3.0-or-later` (+ ligne
-  `SPDX-FileCopyrightText`). L'arbre existant est en GPL-3.0-or-later ;
-  AGPL-3.0 est compatible avec GPLv3, la combinaison reste valide.
+  `SPDX-License-Identifier: GPL-3.0-or-later` (+ ligne
+  `SPDX-FileCopyrightText`), comme tout le reste de l'arbre.
 - Aucun secret (clé, token, `.env`) dans le code, les tests ou les logs.
 - Aucun trafic réseau hors boucle locale / VM (pas de tunnel, pas
   d'écoute publique, pas d'egress externe).
@@ -174,7 +173,7 @@ code externe.
 - [ ] Aucune régression de perf (forward dense < 200 µs, run 32 < 10 s, seuils `docs/BENCHMARKS.md`).
 - [ ] Reprise sur crash : tuer le translator mid-agent, `replay` rejoue la session (couvert comme A3/test_pg.sh).
 - [ ] La file FIFO gère un `agent` soumis pendant un run actif (`{"state": "queued", "position": N}`).
-- [ ] En-têtes AGPL-3.0-or-later sur tout fichier nouveau ; **aucun code copié de Mistral ou d'ailleurs**.
+- [ ] En-têtes GPL-3.0-or-later sur tout fichier nouveau ; **aucun code copié de Mistral ou d'ailleurs**.
 - [ ] Aucun secret, aucune URL externe, aucune donnée personnelle dans code, tests ou logs.
 - [ ] `SPEC.md` / `README.md` / `PLAN.md` à jour ; `docs/WORLD-AGENT.md` (schéma de la boucle + des outils + sécurité) ajouté.
 
