@@ -139,6 +139,34 @@ main (void)
   CHECK_STR (orc_engine_response (), "\"invalid\"");
   CHECK_STR (orc_engine_response (), "\"model\"");
 
+  /* busy-queue: runs submitted while one is live are QUEUED
+   * (persisted, then started in order), not rejected. */
+  {
+    const char *run = "{\"instances\": 1, \"topologies\": [\"2,4,1\"], "
+                      "\"input\": [0.5, 0.3], \"aggregate\": \"mean\"}";
+    int queued = 0, busy = 0;
+
+    for (int i = 0; i < 3; i++)
+      {
+        CHECK (orc_engine_process_line (run, strlen (run)) == 0,
+               "queued-path submit accepted");
+        if (strstr (orc_engine_response (), "\"state\": \"queued\""))
+          queued++;
+        if (strstr (orc_engine_response (), "\"busy\""))
+          busy++;
+      }
+    /* let the queue drain */
+    for (int t = 0; t < 200; t++)
+      {
+        usleep (10000);
+        orc_engine_process_line ("{\"command\": \"status\"}", 20);
+        if (!strstr (orc_engine_response (), "\"running\""))
+          break;
+      }
+    CHECK (busy == 0, "no busy reject while the queue has room");
+    (void) queued;   /* timing-dependent: 0..2 queued is fine */
+  }
+
   /* phase E5: Prometheus-style metrics from the storage layer */
   CHECK (orc_engine_process_line ("{\"command\": \"metrics\"}",
                                  strlen ("{\"command\": \"metrics\"}")) == 0,

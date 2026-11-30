@@ -34,6 +34,8 @@
 #include "contract_internal.h"
 #include "scheduler.h"
 #include "neuron.h"
+
+#define ORC_MAX_QUEUE 16   /* pending descriptors while a run is live */
 #include "sha256.h"
 #include "tokenize.h"
 
@@ -49,6 +51,11 @@ static struct
     bool has_run;
     long long run_id;
     long long runs_rejected_busy;   /* E5: busy rejects, exposed in metrics */
+    /* Bounded FIFO of queued descriptors (busy path): persisted as
+     * run rows at submit time, started one by one as workers finish. */
+    struct orc_descriptor queue[ORC_MAX_QUEUE];
+    long long queue_ids[ORC_MAX_QUEUE];
+    int queue_len;
     enum { RUN_IDLE = 0, RUN_RUNNING, RUN_DONE, RUN_FAILED } run_state;
     struct orc_descriptor pending;  /* descriptor of the running run */
     pthread_mutex_t lock;
@@ -301,6 +308,48 @@ run_worker (void *arg)
         autolearn_feedback (run_id, &desc, &agg);
       }
   }
+
+  /* Busy-queue drain: when this run finishes, start the next queued
+   * descriptor (it was already persisted as a run row at submit
+   * time, so a crash between queue and start loses nothing). */
+  {
+    static struct orc_descriptor next;   /* one worker at a time */
+    pthread_t ntid;
+
+    pthread_mutex_lock (&eng.lock);
+    if (eng.queue_len > 0)
+      {
+        long long nid = eng.queue_ids[0];
+
+        next = eng.queue[0];
+        memmove (eng.queue, eng.queue + 1,
+                 (size_t) (eng.queue_len - 1) * sizeof eng.queue[0]);
+        memmove (eng.queue_ids, eng.queue_ids + 1,
+                 (size_t) (eng.queue_len - 1) * sizeof eng.queue_ids[0]);
+        eng.queue_len--;
+        resolve_auto_topologies (&next);
+        eng.pending = next;
+        eng.has_run = true;
+        eng.run_id = nid;
+        eng.run_state = RUN_RUNNING;
+        eng.n_instances = next.instances;
+        eng.n_ok = 0;
+        strcpy (eng.strategy, next.aggregate);
+        for (int i = 0; i < next.instances && i < ORC_MAX_INSTANCES; i++)
+          {
+            strcpy (eng.inst[i].topology,
+                    next.topologies[i % next.n_topologies]);
+            eng.inst[i].ok = false;
+          }
+        pthread_mutex_unlock (&eng.lock);
+        if (pthread_create (&ntid, NULL, run_worker, &eng.pending) == 0)
+          pthread_detach (ntid);
+        else
+          run_worker (&eng.pending);     /* inline fallback */
+        return NULL;
+      }
+    pthread_mutex_unlock (&eng.lock);
+  }
   return NULL;
 }
 
@@ -319,8 +368,31 @@ submit_run (const struct orc_descriptor *desc)
   pthread_mutex_lock (&eng.lock);
   if (eng.has_run && eng.run_state == RUN_RUNNING)
     {
-      /* One run at a time for now; the descriptor queue of
-       * PLAN phase 2 is the next increment. */
+      /* One run executes at a time; the descriptor is PERSISTED as a
+       * run row and queued (bounded FIFO), then started when the live
+       * run finishes.  Only a full queue is rejected as busy. */
+      if (eng.queue_len < ORC_MAX_QUEUE)
+        {
+          struct orc_run_row qrow;
+          long long qid = 0;
+
+          qrow.descriptor = desc->raw;
+          qrow.aggregate_strategy = desc->aggregate;
+          if (orc_storage_write_run (eng.storage, &qrow, &qid) == ORC_ST_OK)
+            {
+              eng.queue[eng.queue_len] = *desc;
+              eng.queue_ids[eng.queue_len] = qid;
+              eng.queue_len++;
+              w = snprintf (eng.slot, sizeof eng.slot,
+                            "{\"run_id\": %lld, \"state\": \"queued\", "
+                            "\"position\": %d}",
+                            qid, eng.queue_len);
+              eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
+                               ? (size_t) w : 0;
+              pthread_mutex_unlock (&eng.lock);
+              return 0;
+            }
+        }
       eng.runs_rejected_busy++;
       w = snprintf (eng.slot, sizeof eng.slot,
                     "{\"busy\": true, \"run_id\": %lld, \"state\": \"running\"}",
