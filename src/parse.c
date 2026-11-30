@@ -134,6 +134,8 @@ orc_parse (const char *line, size_t len,
             req->command = ORC_CMD_AUTOLEARN;
           else if (strcmp (c, "conversation") == 0)
             req->command = ORC_CMD_CONVERSATION;
+          else if (strcmp (c, "shard") == 0)
+            req->command = ORC_CMD_SHARD;
           else
             {
               req->invalid = ORC_INVALID_VALUE;
@@ -214,6 +216,52 @@ orc_parse (const char *line, size_t len,
               return;
             }
           req->has_threshold = true;
+        }
+      else if (strcmp (keybuf, "model") == 0)
+        {
+          /* shard: {"command": "shard", "model": "/path/model.nn", ...} */
+          const char *m;
+          size_t mlen = 0;
+
+          m = parse_string (&sc, &mlen);
+          if (m == NULL)
+            {
+              req->invalid = ORC_INVALID_JSON;
+              return;
+            }
+          if (mlen >= sizeof req->model)
+            {
+              req->invalid = ORC_INVALID_TOOLONG;
+              set_detail (req, "model");
+              return;
+            }
+          memcpy (req->model, m, mlen);
+          req->model[mlen] = '\0';
+          req->has_model = true;
+        }
+      else if (strcmp (keybuf, "shards") == 0)
+        {
+          size_t v0, v1;
+
+          if (skip_value (&sc, &v0, &v1) < 0)
+            {
+              req->invalid = ORC_INVALID_JSON;
+              return;
+            }
+          {
+            char numbuf[24];
+
+            if (v1 - v0 >= sizeof numbuf)
+              {
+                req->invalid = ORC_INVALID_TYPE;
+                set_detail (req, "shards");
+                return;
+              }
+            memcpy (numbuf, sc.s + v0, v1 - v0);
+            numbuf[v1 - v0] = '\0';
+            req->shards = atoll (numbuf);
+          }
+          req->has_shards = true;
         }
       else if (strcmp (keybuf, "rounds") == 0)
         {
@@ -335,7 +383,8 @@ orc_parse (const char *line, size_t len,
            * is fetched, not given); conversation likewise carries
            * its descriptor in a nested "run". */
           if ((req->command == ORC_CMD_FETCH_RUN && have_run && have_url)
-              || (req->command == ORC_CMD_CONVERSATION && have_run))
+              || (req->command == ORC_CMD_CONVERSATION && have_run)
+              || (req->command == ORC_CMD_SHARD && have_run))
             return;
           req->invalid = ORC_INVALID_KEY;
           set_detail (req, "command");

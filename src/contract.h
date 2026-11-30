@@ -49,6 +49,7 @@ enum orc_command
     ORC_CMD_AUTOLEARN,    /* {"command": "autolearn", "enabled": b,  */
                           /*  "threshold": x} (self-learning loop)   */
     ORC_CMD_CONVERSATION, /* {"command": "conversation", "rounds": N, */
+    ORC_CMD_SHARD,        /* {"command": "shard", "model": ..., "shards": N, */
                           /*  + descriptor keys} : the instances     */
                           /*  talk to each other for N rounds, the    */
                           /*  transcript is archived in /db           */
@@ -94,6 +95,11 @@ struct orc_request
     bool has_threshold;
     double threshold;
     long long rounds;      /* conversation: number of exchange rounds */
+    /* shard (phase E3): model file + shard count; input comes from run */
+    char model[512];
+    long long shards;
+    bool has_model;
+    bool has_shards;
     /* When command is ORC_CMD_INVALID: */
     enum orc_invalid invalid;
     char invalid_detail[32];

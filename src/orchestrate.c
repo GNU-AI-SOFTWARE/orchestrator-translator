@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +33,7 @@
 #include "aggregator.h"
 #include "contract_internal.h"
 #include "scheduler.h"
+#include "neuron.h"
 #include "sha256.h"
 #include "tokenize.h"
 
@@ -1495,6 +1497,199 @@ do_watch (void)
   eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
 }
 
+/* do_shard — phase E3: shard one .nn model over the /llm fleet.  The
+ * model's computed layers 1..L-1 are split into N contiguous slices;
+ * slice i runs on instance i+1 ("load <model>", "slice A:B", "input …"),
+ * and each slice's output vector is the next slice's input.  The final
+ * slice's output is the sharded forward pass — identical to a local
+ * full forward on the same model (verified by neuron test_slice). */
+static void
+do_shard (const struct orc_request *req)
+{
+  static char text[ORC_INST_TEXT_MAX];
+  double cur[ORC_MAX_INPUT];
+  double out[ORC_MAX_OUTPUT];
+  uint8_t header[32];
+  uint8_t lc;
+  uint16_t sizes[8];
+  int n_cur, n_out = 0;
+  long long nshards;
+  int fd, w, layer_lo;
+  size_t off;
+
+  if (!req->has_model || !req->has_shards || req->desc.n_input <= 0)
+    {
+      slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                       ORC_INVALID_FIELD, "shard"));
+      return;
+    }
+
+  /* Dense .nn header (v2/v4): magic u32, version u16, layer_count u8,
+   * layer_sizes u16[8].  Sparse v3 sharding is rejected explicitly. */
+  fd = open (req->model, O_RDONLY);
+  if (fd < 0 || read (fd, header, sizeof header) != (ssize_t) sizeof header)
+    {
+      if (fd >= 0)
+        close (fd);
+      slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                       ORC_INVALID_VALUE, "model"));
+      return;
+    }
+  close (fd);
+  {
+    uint32_t magic;
+    uint16_t version;
+
+    memcpy (&magic, header, 4);
+    memcpy (&version, header + 4, 2);
+    if (magic != 0x4E455552u || (version != 2u && version != 4u))
+      {
+        slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                         ORC_INVALID_VALUE, "model"));
+        return;
+      }
+  }
+  lc = header[6];
+  if (lc < 2 || lc > 8)
+    {
+      slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                       ORC_INVALID_VALUE, "model"));
+      return;
+    }
+  for (int i = 0; i < 8; i++)
+    memcpy (&sizes[i], header + 7 + 2 * i, 2);
+
+  nshards = req->shards;
+  if (nshards < 1)
+    nshards = 1;
+  if (nshards > lc - 1)
+    nshards = lc - 1;
+  if (nshards > ORC_MAX_INSTANCES)
+    nshards = ORC_MAX_INSTANCES;
+
+  n_cur = req->desc.n_input > ORC_MAX_INPUT ? ORC_MAX_INPUT
+                                             : req->desc.n_input;
+  memcpy (cur, req->desc.input, (size_t) n_cur * sizeof cur[0]);
+
+  layer_lo = 1;
+  for (long long i = 0; i < nshards; i++)
+    {
+      /* Split layers 1..lc-1 into N contiguous chunks, first chunks get
+       * the remainder. */
+      int chunk = (int) ((lc - 1) / nshards
+                         + (i < (lc - 1) % nshards ? 1 : 0));
+      int layer_hi = layer_lo + chunk - 1;
+      struct orc_inst inst;
+      char cmd[600];
+      char input_line[ORC_MAX_INPUT * 16 + 2];
+      long len;
+
+      if (orc_inst_begin (&eng.io, (int) i + 1, &inst) < 0)
+        {
+          slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                           ORC_INVALID_VALUE,
+                                           "instances"));
+          return;
+        }
+      snprintf (cmd, sizeof cmd, "load %s", req->model);
+      if (orc_inst_write (&inst, cmd) < 0)
+        {
+          orc_inst_end (&inst);
+          slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                           ORC_INVALID_VALUE,
+                                           "instances"));
+          return;
+        }
+      snprintf (cmd, sizeof cmd, "slice %d:%d", layer_lo, layer_hi);
+      if (orc_inst_write (&inst, cmd) < 0)
+        {
+          orc_inst_end (&inst);
+          slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                           ORC_INVALID_VALUE,
+                                           "instances"));
+          return;
+        }
+      if (orc_neuron_input_line (cur, n_cur, input_line,
+                                 sizeof input_line) == 0)
+        {
+          orc_inst_end (&inst);
+          slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                           ORC_INVALID_VALUE, "input"));
+          return;
+        }
+      {
+        char full[ORC_MAX_INPUT * 16 + 8];
+
+        snprintf (full, sizeof full, "input %s", input_line);
+        if (orc_inst_write (&inst, full) < 0)
+          {
+            orc_inst_end (&inst);
+            slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                             ORC_INVALID_VALUE,
+                                             "instances"));
+            return;
+          }
+      }
+      len = orc_inst_read (&inst, text, sizeof text);
+      orc_inst_end (&inst);
+      if (len < 0)
+        {
+          slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                           ORC_INVALID_VALUE,
+                                           "instances"));
+          return;
+        }
+      text[len < (long) sizeof text ? len : (long) sizeof text - 1] = '\0';
+      n_out = orc_neuron_parse_outputs (text, (size_t) len, out,
+                                        ORC_MAX_OUTPUT);
+      if (n_out <= 0)
+        {
+          slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                           ORC_INVALID_VALUE,
+                                           "output"));
+          return;
+        }
+      if (i + 1 < nshards)
+        {
+          n_cur = n_out > ORC_MAX_INPUT ? ORC_MAX_INPUT : n_out;
+          memcpy (cur, out, (size_t) n_cur * sizeof cur[0]);
+        }
+      layer_lo = layer_hi + 1;
+    }
+
+  w = snprintf (eng.slot, sizeof eng.slot,
+                "{\"command\": \"shard\", \"model\": \"%s\", "
+                "\"shards\": %lld, \"layers\": %d, \"output\": [",
+                req->model, nshards, lc);
+  if (w < 0 || (size_t) w >= sizeof eng.slot)
+    {
+      slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                       ORC_INVALID_TOOLONG, "shard"));
+      return;
+    }
+  off = (size_t) w;
+  for (int i = 0; i < n_out; i++)
+    {
+      w = snprintf (eng.slot + off, sizeof eng.slot - off, "%s%.6f",
+                    i ? ", " : "", out[i]);
+      if (w < 0 || (size_t) w >= sizeof eng.slot - off)
+        {
+          slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                           ORC_INVALID_TOOLONG, "output"));
+          return;
+        }
+      off += (size_t) w;
+    }
+  w = snprintf (eng.slot + off, sizeof eng.slot - off, "]}");
+  if (w < 0 || (size_t) w >= sizeof eng.slot - off)
+    {
+      slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                       ORC_INVALID_TOOLONG, "output"));
+      return;
+    }
+  eng.slot_len = off + (size_t) w;
+}
+
 /* do_conversation — the 32 instances talk to each other: each round
  * feeds the previous round's aggregate output back as the input of
  * every instance, so the fleet converses.  Every round is a full run
@@ -1781,6 +1976,11 @@ orc_engine_process_line (const char *line, size_t len)
       pthread_mutex_lock (&eng.lock);
       do_autolearn (&req);
       pthread_mutex_unlock (&eng.lock);
+      return 0;
+
+    case ORC_CMD_SHARD:
+      /* Sharded forward over the fleet; synchronous like replay. */
+      do_shard (&req);
       return 0;
 
     case ORC_CMD_CONVERSATION:
