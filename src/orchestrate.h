@@ -36,6 +36,11 @@ struct orc_config
     const char *httpfs;       /* phase 3: httpfs binary for fetch */
     int nodes;                /* phase 4.1: logical nodes (default 1) */
     int fleet;                /* phase 4.1: fleet size (default 64) */
+    int min_online;           /* phase 4.3: autoscaling floor (default 1) */
+    int max_online;           /* phase 4.3: autoscaling ceiling (default fleet) */
+    bool autoscale;           /* phase 4.3: scale down when idle (default true) */
+    long long idle_timeout;   /* phase 4.3: idle seconds before scale-down
+                                 (default 30) */
   };
 
 /* Init from a configuration; the initial response slot is the

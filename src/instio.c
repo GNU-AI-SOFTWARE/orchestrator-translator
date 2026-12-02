@@ -121,9 +121,49 @@ mount_instance (struct orc_instio *io, const char *path)
     return -1;
   if (!WIFEXITED (status) || WEXITSTATUS (status) != 0)
     {
-      errno = ENOENT;                       /* the mount failed */
-      return -1;
+      /* Phase 4.3: a query `settrans <path>` FAILS with EBUSY when
+       * a translator is already active on the node — that is not a
+       * failure, the node is served. */
+      pid = fork ();
+      if (pid < 0)
+        {
+          errno = ENOENT;
+          return -1;
+        }
+      if (pid == 0)
+        {
+          execlp ("settrans", "settrans", path, (char *) NULL);
+          _exit (127);
+        }
+      if (waitpid (pid, &status, 0) < 0 || !WIFEXITED (status)
+          || WEXITSTATUS (status) != 0)
+        {
+          errno = ENOENT;                   /* the mount failed */
+          return -1;
+        }
     }
+  return 0;
+}
+
+/* node mode: detach the translator of PATH (settrans -fg), leaving a
+ * plain file as the mount point.  Returns 0 when no translator is
+ * active anymore. */
+static int
+unmount_instance (const char *path)
+{
+  pid_t pid;
+  int status;
+
+  pid = fork ();
+  if (pid < 0)
+    return -1;
+  if (pid == 0)
+    {
+      execlp ("settrans", "settrans", "-fg", path, (char *) NULL);
+      _exit (127);
+    }
+  if (waitpid (pid, &status, 0) < 0)
+    return -1;
   return 0;
 }
 
@@ -309,12 +349,61 @@ orc_instio_set_fleet (struct orc_instio *io, int fleet)
   if (fleet > ORC_MAX_INSTANCES)
     fleet = ORC_MAX_INSTANCES;
   io->fleet = fleet;
+  if (io->online < 1 || io->online > fleet)
+    io->online = fleet;          /* phase 4.3: all online by default */
 }
 
 int
 orc_instio_per_node (const struct orc_instio *io)
 {
-  int per_node = io->fleet / (io->nodes > 0 ? io->nodes : 1);
+  /* phase 4.3: partition the ONLINE fleet, not the max one */
+  int online = io->online > 0 ? io->online : io->fleet;
+  int per_node = online / (io->nodes > 0 ? io->nodes : 1);
 
   return per_node < 1 ? 1 : per_node;
+}
+
+/* Phase 4.3: autoscaling.  TARGET is clamped to [1, fleet]; returns
+ * the new online count (may be lower than TARGET when a mount
+ * fails). */
+int
+orc_instio_scale_to (struct orc_instio *io, int target)
+{
+  if (target < 1)
+    target = 1;
+  if (target > io->fleet)
+    target = io->fleet;
+  if (io->online < 1)
+    io->online = io->fleet;
+
+  /* scale up: mount the missing instances, lowest id first */
+  while (io->online < target)
+    {
+      int id = io->online + 1;
+      char path[512];
+
+      if (io->mode == 0 && io->mount)
+        {
+          snprintf (path, sizeof path, "%s%d", io->base, id);
+          if (mount_instance (io, path) < 0)
+            break;                  /* mount failed: stop here */
+        }
+      io->online++;
+    }
+
+  /* scale down: detach the highest instances */
+  while (io->online > target)
+    {
+      int id = io->online;
+      char path[512];
+
+      if (io->mode == 0 && io->mount)
+        {
+          snprintf (path, sizeof path, "%s%d", io->base, id);
+          unmount_instance (path);
+        }
+      io->online--;
+    }
+
+  return io->online;
 }

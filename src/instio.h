@@ -36,6 +36,8 @@ struct orc_instio
     int fleet;                      /* phase 4.1: fleet size (instances
                                      * 1..fleet exist); default
                                      * ORC_MAX_INSTANCES */
+    int online;                     /* phase 4.3: instances currently
+                                     * online (mounted); default fleet */
   };
 
 struct orc_inst
@@ -73,6 +75,12 @@ void orc_instio_set_fleet (struct orc_instio *io, int fleet);
 
 /* Node index (0-based) owning global instance ID. */
 int orc_inst_node_of (const struct orc_instio *io, int id);
+
+/* Phase 4.3 (autoscaling): scale the online fleet to TARGET (clamped
+ * to [1, fleet]).  Scale up mounts the missing /llm<N> (node mode with
+ * mount enabled; other modes just count).  Scale down detaches the
+ * highest /llm<N> (settrans -fg).  Returns the new online count. */
+int orc_instio_scale_to (struct orc_instio *io, int target);
 
 /* Write ONE full command line (newline added here): a topology
  * line or an input line.  One write RPC is one command on the

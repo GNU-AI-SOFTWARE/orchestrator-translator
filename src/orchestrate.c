@@ -27,6 +27,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -59,6 +60,12 @@ static struct
     int queue_prio[ORC_MAX_QUEUE];   /* phase 4.2: priority per queued run */
     int queue_len;
     long long cancel_run_id;          /* phase 4.2: 0 = no cancel requested */
+    /* phase 4.3: autoscaling */
+    bool autoscale;
+    int min_online;
+    int max_online;
+    long long idle_timeout;           /* seconds */
+    time_t idle_since;                /* last time the engine was busy */
     enum { RUN_IDLE = 0, RUN_RUNNING, RUN_DONE, RUN_FAILED,
            RUN_CANCELLED } run_state;
     struct orc_descriptor pending;  /* descriptor of the running run */
@@ -148,8 +155,10 @@ build_status_into (char *buf, size_t cap)
   if (!eng.has_run)
     {
       w = snprintf (buf, cap, "{\"run_id\": 0, \"state\": \"idle\","
-                   " \"nodes\": %d, \"queue_len\": %d, \"instances\": []}",
-                   eng.io.nodes > 0 ? eng.io.nodes : 1, eng.queue_len);
+                   " \"nodes\": %d, \"queue_len\": %d, \"online\": %d,"
+                   " \"instances\": []}",
+                   eng.io.nodes > 0 ? eng.io.nodes : 1, eng.queue_len,
+                   eng.io.online);
       return w > 0 && (size_t) w < cap ? (size_t) w : 0;
     }
 
@@ -158,9 +167,9 @@ build_status_into (char *buf, size_t cap)
                       : eng.run_state == RUN_CANCELLED ? "cancelled" : "failed";
 
   w = snprintf (buf, cap, "{\"run_id\": %lld, \"state\": \"%s\", \"nodes\": %d,"
-               " \"queue_len\": %d, \"instances\": [",
+               " \"queue_len\": %d, \"online\": %d, \"instances\": [",
                eng.run_id, state, eng.io.nodes > 0 ? eng.io.nodes : 1,
-               eng.queue_len);
+               eng.queue_len, eng.io.online);
   if (w < 0 || (size_t) w >= cap)
     return 0;
   n = (size_t) w;
@@ -285,6 +294,7 @@ build_result (void)
 
 static void *run_worker (void *arg);
 static void resolve_auto_topologies (struct orc_descriptor *desc);
+static int ensure_online (int n);          /* phase 4.3 */
 
 /* Phase 4.2 cancellation predicate, polled by the scheduler between
  * instances: true when a cancel was requested for the live run. */
@@ -314,6 +324,7 @@ start_queued_head (void)
   pthread_mutex_lock (&eng.lock);
   if (eng.queue_len <= 0)
     {
+      eng.idle_since = time (NULL);    /* phase 4.3: idle clock starts */
       pthread_mutex_unlock (&eng.lock);
       return;
     }
@@ -327,6 +338,7 @@ start_queued_head (void)
            (size_t) (eng.queue_len - 1) * sizeof eng.queue_prio[0]);
   eng.queue_len--;
   resolve_auto_topologies (&next);
+  ensure_online (next.instances);      /* phase 4.3 */
   eng.pending = next;
   eng.has_run = true;
   eng.run_id = nid;
@@ -386,6 +398,7 @@ run_worker (void *arg)
     {
       pthread_mutex_lock (&eng.lock);
       eng.run_state = RUN_FAILED;
+      eng.idle_since = time (NULL);
       build_result ();
       pthread_mutex_unlock (&eng.lock);
       start_queued_head ();
@@ -406,6 +419,7 @@ run_worker (void *arg)
       pthread_mutex_lock (&eng.lock);
       eng.run_state = RUN_CANCELLED;
       eng.cancel_run_id = 0;
+      eng.idle_since = time (NULL);
       build_result ();
       pthread_mutex_unlock (&eng.lock);
       start_queued_head ();
@@ -450,6 +464,9 @@ run_worker (void *arg)
   /* Busy-queue drain: when this run finishes, start the next queued
    * descriptor (it was already persisted as a run row at submit
    * time, so a crash between queue and start loses nothing). */
+  pthread_mutex_lock (&eng.lock);
+  eng.idle_since = time (NULL);
+  pthread_mutex_unlock (&eng.lock);
   start_queued_head ();
   return NULL;
 }
@@ -555,6 +572,8 @@ submit_run (const struct orc_descriptor *desc)
       }
   }
 
+  /* phase 4.3: the fleet scales up to the run's instance count */
+  ensure_online (desc->instances);
   eng.has_run = true;
   eng.run_id = run_id;
   eng.run_state = RUN_RUNNING;
@@ -1765,6 +1784,18 @@ do_metrics (void)
   M ("# HELP gnuai_instances_online Instances of the last run\n"
      "# TYPE gnuai_instances_online gauge\n");
   M ("gnuai_instances_online %d\n", eng.n_instances);
+  M ("# HELP gnuai_fleet_online Instances of the fleet currently online (phase 4.3)\n"
+     "# TYPE gnuai_fleet_online gauge\n");
+  M ("gnuai_fleet_online %d\n", eng.io.online);
+  M ("# HELP gnuai_fleet_min Autoscaling floor\n"
+     "# TYPE gnuai_fleet_min gauge\n");
+  M ("gnuai_fleet_min %d\n", eng.min_online);
+  M ("# HELP gnuai_fleet_max Autoscaling ceiling\n"
+     "# TYPE gnuai_fleet_max gauge\n");
+  M ("gnuai_fleet_max %d\n", eng.max_online);
+  M ("# HELP gnuai_queue_len Runs waiting in the FIFO queue (phase 4.2)\n"
+     "# TYPE gnuai_queue_len gauge\n");
+  M ("gnuai_queue_len %d\n", eng.queue_len);
   {
     long long aruns = 0, aturns = 0;
 
@@ -2418,6 +2449,113 @@ do_autolearn (const struct orc_request *req)
  *  update or delete).
  * ------------------------------------------------------------------- */
 
+/* ---------------------------------------------------------------------
+ *  Phase 4.3 — autoscaling: the online fleet follows the load.
+ *  Scale up happens at submit time (a run never starts with fewer
+ *  instances online than it asks for, ceiling = max_online); scale
+ *  down happens lazily on read commands when the engine has been
+ *  idle for idle_timeout seconds (floor = min_online).
+ * ------------------------------------------------------------------- */
+
+/* Make sure at least N instances are online (bounded by max_online).
+ * The caller holds eng.lock.  Returns the online count. */
+static int
+ensure_online (int n)
+{
+  int target = n;
+
+  if (target > eng.max_online)
+    target = eng.max_online;
+  if (target < 1)
+    target = 1;
+  if (eng.io.online < target)
+    orc_instio_scale_to (&eng.io, target);
+  return eng.io.online;
+}
+
+/* Lazy scale-down, called on read commands (status/queue/metrics).
+ * The caller holds eng.lock. */
+static void
+maybe_scale_down (void)
+{
+  if (!eng.autoscale)
+    return;
+  if (eng.has_run && eng.run_state == RUN_RUNNING)
+    return;
+  if (eng.queue_len > 0)
+    return;
+  if (eng.io.online <= eng.min_online)
+    return;
+  if (difftime (time (NULL), eng.idle_since) < (double) eng.idle_timeout)
+    return;
+  orc_instio_scale_to (&eng.io, eng.min_online);
+}
+
+/* {"command": "scale", "target": N} — manual scale of the fleet. */
+static void
+do_scale (const struct orc_request *req)
+{
+  /* The caller holds eng.lock. */
+  int target = (int) req->scale_target;
+  int online;
+  int w;
+
+  if (target > eng.max_online)
+    target = eng.max_online;
+  if (target < eng.min_online)
+    target = eng.min_online;
+  online = orc_instio_scale_to (&eng.io, target);
+  eng.idle_since = time (NULL);
+  w = snprintf (eng.slot, sizeof eng.slot,
+                "{\"command\": \"scale\", \"online\": %d, "
+                "\"min\": %d, \"max\": %d}",
+                online, eng.min_online, eng.max_online);
+  eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
+}
+
+/* {"command": "autoscale", "enabled": b, "min": m, "max": M,
+ *  "idle_timeout": s} — tune the autoscaler. */
+static void
+do_autoscale (const struct orc_request *req)
+{
+  /* The caller holds eng.lock. */
+  int w;
+
+  if (req->autoscale_set && req->command == ORC_CMD_AUTOSCALE)
+    {
+      /* "enabled" sets both autolearn_set and autoscale flags; only
+       * apply the fields meaningful here. */
+    }
+  if (req->has_min)
+    eng.min_online = (int) req->min_online;
+  if (req->has_max)
+    eng.max_online = (int) req->max_online;
+  if (req->has_idle)
+    eng.idle_timeout = req->idle_timeout;
+  if (req->autoscale_set)
+    {
+      /* enabled flag: the parser shares it with autolearn; a bare
+       * "enabled" key toggles autoscale too */
+      eng.autoscale = req->autoscale_enabled;
+    }
+  if (eng.min_online < 1)
+    eng.min_online = 1;
+  if (eng.max_online > eng.io.fleet)
+    eng.max_online = eng.io.fleet;
+  if (eng.max_online < eng.min_online)
+    eng.max_online = eng.min_online;
+  if (eng.io.online > eng.max_online)
+    orc_instio_scale_to (&eng.io, eng.max_online);
+  w = snprintf (eng.slot, sizeof eng.slot,
+                "{\"command\": \"autoscale\", \"enabled\": %s, "
+                "\"min\": %d, \"max\": %d, \"idle_timeout\": %lld, "
+                "\"online\": %d}",
+                eng.autoscale ? "true" : "false",
+                eng.min_online, eng.max_online, eng.idle_timeout,
+                eng.io.online);
+  eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
+}
+
 /* {"command": "queue"} — list the queued runs, head first. */
 static void
 do_queue (void)
@@ -2840,6 +2978,16 @@ orc_engine_init (const struct orc_config *cfg)
   eng.run_state = RUN_IDLE;
   eng.queue_len = 0;
   eng.cancel_run_id = 0;
+  /* phase 4.3: autoscaling defaults */
+  eng.autoscale = cfg->autoscale;
+  eng.min_online = cfg->min_online > 0 ? cfg->min_online : 1;
+  eng.max_online = cfg->max_online > 0 ? cfg->max_online : eng.io.fleet;
+  if (eng.max_online > eng.io.fleet)
+    eng.max_online = eng.io.fleet;
+  if (eng.min_online > eng.max_online)
+    eng.min_online = eng.max_online;
+  eng.idle_timeout = cfg->idle_timeout > 0 ? cfg->idle_timeout : 30;
+  eng.idle_since = time (NULL);
   eng.autolearn = false;
   eng.autolearn_threshold = 0.8;
   eng.autolearn_count = 0;
@@ -2898,6 +3046,7 @@ orc_engine_process_line (const char *line, size_t len)
 
     case ORC_CMD_STATUS:
       pthread_mutex_lock (&eng.lock);
+      maybe_scale_down ();          /* phase 4.3: lazy scale-down */
       build_status ();
       pthread_mutex_unlock (&eng.lock);
       return 0;
@@ -2950,6 +3099,7 @@ orc_engine_process_line (const char *line, size_t len)
 
     case ORC_CMD_METRICS:
       pthread_mutex_lock (&eng.lock);
+      maybe_scale_down ();
       do_metrics ();
       pthread_mutex_unlock (&eng.lock);
       return 0;
@@ -2967,7 +3117,20 @@ orc_engine_process_line (const char *line, size_t len)
 
     case ORC_CMD_QUEUE:
       pthread_mutex_lock (&eng.lock);
+      maybe_scale_down ();
       do_queue ();
+      pthread_mutex_unlock (&eng.lock);
+      return 0;
+
+    case ORC_CMD_SCALE:
+      pthread_mutex_lock (&eng.lock);
+      do_scale (&req);
+      pthread_mutex_unlock (&eng.lock);
+      return 0;
+
+    case ORC_CMD_AUTOSCALE:
+      pthread_mutex_lock (&eng.lock);
+      do_autoscale (&req);
       pthread_mutex_unlock (&eng.lock);
       return 0;
 

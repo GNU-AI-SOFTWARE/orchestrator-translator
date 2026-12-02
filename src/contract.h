@@ -54,6 +54,8 @@ enum orc_command
     ORC_CMD_AGENT,        /* {"command": "agent", "goal": ..., ...} (world agent) */
     ORC_CMD_QUEUE,        /* {"command": "queue"} — list queued runs (4.2) */
     ORC_CMD_CANCEL,       /* {"command": "cancel", "run_id": N} (4.2) */
+    ORC_CMD_SCALE,        /* {"command": "scale", "target": N} (4.3) */
+    ORC_CMD_AUTOSCALE,    /* {"command": "autoscale", "enabled": b, ...} (4.3) */
                           /*  + descriptor keys} : the instances     */
                           /*  talk to each other for N rounds, the    */
                           /*  transcript is archived in /db           */
@@ -119,6 +121,17 @@ struct orc_request
     long long agent_instance; /* 0 = unset (default 1), >= 1 */
     long long agent_fleet;    /* world-agent v2: 0 = unset (default 1),
                                  1..ORC_MAX_INSTANCES /llm nodes vote */
+    /* phase 4.3: autoscaling */
+    bool has_target;            /* scale: "target": N (required) */
+    long long scale_target;
+    bool autoscale_set;         /* autoscale: at least one field given */
+    bool autoscale_enabled;
+    bool has_min;
+    long long min_online;
+    bool has_max;
+    long long max_online;
+    bool has_idle;
+    long long idle_timeout;     /* seconds before scaling down when idle */
     /* When command is ORC_CMD_INVALID: */
     enum orc_invalid invalid;
     char invalid_detail[32];

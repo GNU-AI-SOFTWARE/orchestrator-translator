@@ -70,6 +70,13 @@ print_help (void)
             " nodes (phase 4.1, default 1)\n");
     printf ("      --fleet M       fleet size in /llm nodes (phase 4.1,"
             " default 64)\n");
+    printf ("      --min-instances N  autoscaling floor (phase 4.3, default 1)\n");
+    printf ("      --max-instances N  autoscaling ceiling (phase 4.3,"
+            " default fleet)\n");
+    printf ("      --idle-timeout S   idle seconds before scale-down"
+            " (phase 4.3, default 30)\n");
+    printf ("      --no-autoscale     disable the idle scale-down"
+            " (phase 4.3)\n");
     printf ("      --neuron PATH   neuron translator binary"
             " (node mode)\n");
     printf ("      --no-mount      do not settrans;"
@@ -96,6 +103,7 @@ print_help (void)
 static bool
 handle_options (int argc, char *argv[], struct orc_config *cfg)
 {
+    cfg->autoscale = true;      /* phase 4.3: on unless --no-autoscale */
     for (int i = 1; i < argc; i++)
         {
             if (strcmp (argv[i], "--version") == 0
@@ -127,6 +135,18 @@ handle_options (int argc, char *argv[], struct orc_config *cfg)
                 cfg->nodes = atoi (argv[++i]);
             else if (strcmp (argv[i], "--fleet") == 0)
                 cfg->fleet = atoi (argv[++i]);
+            else if (strcmp (argv[i], "--min-instances") == 0)
+                cfg->min_online = atoi (argv[++i]);
+            else if (strcmp (argv[i], "--max-instances") == 0)
+                cfg->max_online = atoi (argv[++i]);
+            else if (strcmp (argv[i], "--idle-timeout") == 0)
+                cfg->idle_timeout = atoll (argv[++i]);
+            else if (strcmp (argv[i], "--no-autoscale") == 0)
+                {
+                    cfg->autoscale = false;
+                    i++;
+                    continue;
+                }
             else if (strcmp (argv[i], "--neuron") == 0)
                 cfg->neuron_bin = argv[++i];
             else if (strcmp (argv[i], "--storage") == 0)

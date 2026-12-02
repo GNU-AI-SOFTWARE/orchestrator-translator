@@ -20,6 +20,19 @@ par un bump de `version`.
 
 ### Ajouté (post-0.1.2)
 
+- **Phase 4.3 — autoscaling de la flotte `/llmN`** : `orc_instio.online`
+  + `orc_instio_scale_to()` (settrans -a/-fg réels en node mode, comptage
+  en dir mode ; mount tolérant au EBUSY).  Scale-up au submit
+  (`ensure_online`, plafonné à `max`) ; scale-down paresseux sur les
+  commandes de lecture après `idle_timeout` s idle (floor `min`).
+  Commandes `{"command": "scale", "target": N}` et `{"command":
+  "autoscale", "enabled": b, "min": m, "max": M, "idle_timeout": s}` ;
+  options `--min-instances/--max-instances/--idle-timeout/--no-autoscale`.
+  Statut gagne `"online"`, métriques `gnuai_fleet_online/min/max` et
+  `gnuai_queue_len`.  Placement 4.1 désormais calculée sur la flotte
+  ONLINE.  Tests : `test_engine` 116 checks, e2e VM `test_autoscale_e2e.sh`
+  (32→4, 4→32 < 30 s, run 16 instances → online 16, idle → retour à 4).
+
 - **Phase 4.2 — file FIFO persistée, priorités, annulation, reprise
   après crash** : `"priority": N` optionnel dans le descripteur
   (-99..99, défaut 0 ; priorité haute d'abord, FIFO dans une même

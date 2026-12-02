@@ -542,6 +542,60 @@ main (void)
     }
   }
 
+  /* 22. Phase 4.3: autoscaling.  dir mode counts online instances
+   * without real mounts.  Floor 2, ceiling 8, idle timeout 1s. */
+  process ("{\"command\": \"autoscale\", \"enabled\": true,"
+           " \"min\": 2, \"max\": 8, \"idle_timeout\": 1}");
+  CHECK_STR (orc_engine_response (), "\"min\": 2");
+  CHECK_STR (orc_engine_response (), "\"max\": 8");
+  CHECK_STR (orc_engine_response (), "\"online\": 8");  /* clamped to max */
+
+  /* manual scale down to the floor */
+  process ("{\"command\": \"scale\", \"target\": 2}");
+  CHECK_STR (orc_engine_response (), "\"online\": 2");
+  process ("{\"command\": \"status\"}");
+  CHECK_STR (orc_engine_response (), "\"online\": 2");
+
+  /* a run of 6 instances forces a scale up to 6 (ceiling 8) */
+  snprintf (command, sizeof command,
+            "{\"instances\": 6, \"topologies\": [\"2,4,1\"],"
+            " \"input\": [0.5, 0.3], \"aggregate\": \"mean\"}");
+  process_run (command);
+  CHECK_STR (orc_engine_response (), "\"state\": \"done\"");
+  process ("{\"command\": \"status\"}");
+  CHECK_STR (orc_engine_response (), "\"online\": 6");
+
+  /* scale up beyond the ceiling is clamped */
+  process ("{\"command\": \"scale\", \"target\": 64}");
+  CHECK_STR (orc_engine_response (), "\"online\": 8");
+
+  /* metrics expose the fleet gauges */
+  process ("{\"command\": \"metrics\"}");
+  CHECK_STR (orc_engine_response (), "gnuai_fleet_online 8");
+  CHECK_STR (orc_engine_response (), "gnuai_fleet_min 2");
+  CHECK_STR (orc_engine_response (), "gnuai_fleet_max 8");
+
+  /* idle scale-down: after idle_timeout seconds without a run, a
+   * read command brings the fleet back to the floor */
+  sleep (2);
+  process ("{\"command\": \"status\"}");
+  CHECK_STR (orc_engine_response (), "\"online\": 2");
+
+  /* autoscale disabled: no more scale-down */
+  process ("{\"command\": \"autoscale\", \"enabled\": false}");
+  CHECK_STR (orc_engine_response (), "\"enabled\": false");
+  process ("{\"command\": \"scale\", \"target\": 6}");
+  CHECK_STR (orc_engine_response (), "\"online\": 6");
+  sleep (2);
+  process ("{\"command\": \"status\"}");
+  CHECK_STR (orc_engine_response (), "\"online\": 6");
+
+  /* contract: scale needs a valid target */
+  process ("{\"command\": \"scale\"}");
+  CHECK_STR (orc_engine_response (), "\"invalid\"");
+  process ("{\"command\": \"scale\", \"target\": 0}");
+  CHECK_STR (orc_engine_response (), "\"invalid\": \"target\"");
+
   orc_engine_shutdown ();
   /* Leave the tree exactly as we found it (distcheck checks). */
   for (int i = 1; i <= 4; i++)

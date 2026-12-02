@@ -84,6 +84,14 @@ static struct argp_option options[] = {
    "partition the fleet into N logical nodes (phase 4.1, default 1)", 0},
   {"fleet", 'F', "M", 0,
    "fleet size in /llm nodes (phase 4.1, default 64)", 0},
+  {"min-instances", 'm', "N", 0,
+   "autoscaling floor (phase 4.3, default 1)", 0},
+  {"max-instances", 'x', "N", 0,
+   "autoscaling ceiling (phase 4.3, default fleet)", 0},
+  {"idle-timeout", 't', "S", 0,
+   "idle seconds before scale-down (phase 4.3, default 30)", 0},
+  {"no-autoscale", 'A', 0, 0,
+   "disable the idle scale-down (phase 4.3)", 0},
   {"storage", 's', "SPEC", 0,
    "storage backend: db:/db (default), dbexec:<bin> or mem"
    " (tests only)", 0},
@@ -97,6 +105,7 @@ static struct argp_option options[] = {
 
 static struct orc_config cfg = { 0 };
 static bool cfg_no_mount = false;
+static bool cfg_no_autoscale = false;
 
 static error_t
 parse_opt (int key, char *arg, struct argp_state *state)
@@ -118,6 +127,18 @@ parse_opt (int key, char *arg, struct argp_state *state)
     case 'F':
       cfg.fleet = atoi (arg);
       break;
+    case 'm':
+      cfg.min_online = atoi (arg);
+      break;
+    case 'x':
+      cfg.max_online = atoi (arg);
+      break;
+    case 't':
+      cfg.idle_timeout = atoll (arg);
+      break;
+    case 'A':
+      cfg_no_autoscale = true;
+      break;
     case 's':
       cfg.storage = arg;
       break;
@@ -129,6 +150,9 @@ parse_opt (int key, char *arg, struct argp_state *state)
       exit (EXIT_SUCCESS);
     case ARGP_KEY_SUCCESS:
       cfg.mount = !cfg_no_mount;
+      cfg.autoscale = !cfg_no_autoscale;   /* phase 4.3: default on */
+      if (cfg.idle_timeout <= 0)
+        cfg.idle_timeout = 30;
       if (cfg.nodes < 1)
         cfg.nodes = 1;
       if (cfg.fleet < 1)

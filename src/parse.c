@@ -144,6 +144,10 @@ orc_parse (const char *line, size_t len,
             req->command = ORC_CMD_QUEUE;
           else if (strcmp (c, "cancel") == 0)
             req->command = ORC_CMD_CANCEL;
+          else if (strcmp (c, "scale") == 0)
+            req->command = ORC_CMD_SCALE;
+          else if (strcmp (c, "autoscale") == 0)
+            req->command = ORC_CMD_AUTOSCALE;
           else
             {
               req->invalid = ORC_INVALID_VALUE;
@@ -194,6 +198,8 @@ orc_parse (const char *line, size_t len,
               return;
             }
           req->autolearn_set = true;
+          req->autoscale_set = true;   /* same key for autoscale (4.3) */
+          req->autoscale_enabled = req->autolearn_enabled;
         }
       else if (strcmp (keybuf, "threshold") == 0)
         {
@@ -224,6 +230,92 @@ orc_parse (const char *line, size_t len,
               return;
             }
           req->has_threshold = true;
+        }
+      else if (strcmp (keybuf, "target") == 0
+               || strcmp (keybuf, "min") == 0
+               || strcmp (keybuf, "max") == 0
+               || strcmp (keybuf, "idle_timeout") == 0)
+        {
+          /* phase 4.3: integer fields of scale/autoscale */
+          size_t v0, v1;
+
+          if (skip_value (&sc, &v0, &v1) < 0)
+            {
+              req->invalid = ORC_INVALID_JSON;
+              return;
+            }
+          {
+            char numbuf[24];
+
+            if (v1 - v0 >= sizeof numbuf)
+              {
+                req->invalid = ORC_INVALID_TYPE;
+                set_detail (req, keybuf);
+                return;
+              }
+            memcpy (numbuf, sc.s + v0, v1 - v0);
+            numbuf[v1 - v0] = '\0';
+            {
+              const char *p = numbuf;
+              bool neg = false;
+              long long v = 0;
+
+              if (*p == '-')
+                {
+                  neg = true;
+                  p++;
+                }
+              if (*p == '\0')
+                {
+                  req->invalid = ORC_INVALID_TYPE;
+                  set_detail (req, keybuf);
+                  return;
+                }
+              for (; *p; p++)
+                if (*p < '0' || *p > '9')
+                  {
+                    req->invalid = ORC_INVALID_TYPE;
+                    set_detail (req, keybuf);
+                    return;
+                  }
+              for (p = numbuf + (neg ? 1 : 0); *p; p++)
+                v = v * 10 + (*p - '0');
+              if (neg)
+                v = -v;
+              if (strcmp (keybuf, "target") == 0)
+                {
+                  req->scale_target = v;
+                  req->has_target = true;
+                }
+              else if (strcmp (keybuf, "min") == 0)
+                {
+                  req->min_online = v;
+                  req->has_min = true;
+                }
+              else if (strcmp (keybuf, "max") == 0)
+                {
+                  req->max_online = v;
+                  req->has_max = true;
+                }
+              else
+                {
+                  req->idle_timeout = v;
+                  req->has_idle = true;
+                }
+              req->autoscale_set = true;
+              if (strcmp (keybuf, "target") != 0)
+                req->autoscale_set = true;
+            }
+          }
+          if (strcmp (keybuf, "target") == 0
+              && (req->scale_target < 1
+                  || req->scale_target > ORC_MAX_INSTANCES))
+            {
+              req->command = ORC_CMD_INVALID;
+              req->invalid = ORC_INVALID_VALUE;
+              set_detail (req, "target");
+              return;
+            }
         }
       else if (strcmp (keybuf, "model") == 0)
         {
@@ -563,6 +655,20 @@ orc_parse (const char *line, size_t len,
           req->command = ORC_CMD_INVALID;
           req->invalid = ORC_INVALID_FIELD;
           set_detail (req, "run_id");
+          return;
+        }
+      if (req->command == ORC_CMD_SCALE && !req->has_target)
+        {
+          req->command = ORC_CMD_INVALID;
+          req->invalid = ORC_INVALID_FIELD;
+          set_detail (req, "target");
+          return;
+        }
+      if (req->command == ORC_CMD_AUTOSCALE && !req->autoscale_set)
+        {
+          req->command = ORC_CMD_INVALID;
+          req->invalid = ORC_INVALID_FIELD;
+          set_detail (req, "autoscale");
           return;
         }
       return;                       /* STATUS/RESULT/FETCH/REPLAY/HISTORY */
