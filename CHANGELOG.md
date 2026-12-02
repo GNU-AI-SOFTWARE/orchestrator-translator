@@ -20,6 +20,20 @@ par un bump de `version`.
 
 ### Ajouté (post-0.1.2)
 
+- **Phase 4.4 — canary de modèles** : `{"command": "canary", "model":
+  "/path/candidate.nn", "previous": "/path/current.nn", "threshold":
+  0.05, "run": {...sonde...}}`.  Run baseline sur la flotte, sonde du
+  modèle candidat sur 1 instance (1/N de la flotte online), score =
+  1 - max|diff| sur les sorties (style A4) ; `promote` si score >= 1 -
+  threshold (load du candidat sur toute la flotte), `rollback` auto
+  sinon (restaure `previous`).  Décision journalisée en incident
+  `canary-promote`/`canary-rollback`, les deux runs persistés.
+  Métriques `gnuai_canary_promoted_total` / `gnuai_canary_rolled_back_total`.
+  Fix incident : le slot metrics 2048 o était laissé à sa vieille
+  longueur quand la sortie dépassait le cap.  Tests : `test_engine`
+  127 checks, e2e VM `test_canary_e2e.sh` (vrais .nn, promote + rollback
+  auto journalisés).
+
 - **Phase 4.3 — autoscaling de la flotte `/llmN`** : `orc_instio.online`
   + `orc_instio_scale_to()` (settrans -a/-fg réels en node mode, comptage
   en dir mode ; mount tolérant au EBUSY).  Scale-up au submit

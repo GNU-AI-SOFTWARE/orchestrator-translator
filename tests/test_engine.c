@@ -596,9 +596,101 @@ main (void)
   process ("{\"command\": \"scale\", \"target\": 0}");
   CHECK_STR (orc_engine_response (), "\"invalid\": \"target\"");
 
+  /* 23. Phase 4.4: model canary.  The canary instance is the highest
+   * online id; the dir transport serves llm64.out for both the
+   * previous-model probe and the candidate probe. */
+  process ("{\"command\": \"autoscale\", \"min\": 1, \"max\": 64}");
+  process ("{\"command\": \"scale\", \"target\": 64}");
+  CHECK_STR (orc_engine_response (), "\"online\": 64");
+  {
+    char p64[512];
+    FILE *f;
+
+    snprintf (p64, sizeof p64, "%s/llm64.out", dir);
+    f = fopen (p64, "w");
+    if (f != NULL)
+      {
+        fprintf (f, "Output:\n[0]: 0.9\n[1]: 0.8\n");
+        fclose (f);
+      }
+    snprintf (p64, sizeof p64, "%s/llm64.in", dir);
+    f = fopen (p64, "w");
+    if (f != NULL)
+      fclose (f);
+  }
+  /* candidate == previous (same served output) -> promote */
+  process ("{\"command\": \"canary\", \"model\": \"/tmp/cand.nn\","
+           " \"previous\": \"/tmp/prev.nn\", \"threshold\": 0.05,"
+           " \"run\": {\"instances\": 2, \"topologies\": [\"2,4,1\"],"
+           " \"input\": [0.5, 0.3], \"aggregate\": \"mean\"}}");
+  CHECK_STR (orc_engine_response (), "\"decision\": \"promote\"");
+  CHECK_STR (orc_engine_response (), "\"score\": 1.000000");
+  CHECK_STR (orc_engine_response (), "\"canary_instance\": 64");
+  {
+    const struct orc_mem_state *mem =
+      orc_storage_mem_state (orc_engine_storage ());
+    int saw = 0;
+
+    for (int i = 0; i < mem->n_incidents; i++)
+      if (strcmp (mem->incidents[i].kind, "canary-promote") == 0)
+        saw = 1;
+    CHECK (saw);                        /* decision journaled */
+  }
+
+  /* the canary instance now serves a divergent output -> rollback
+   * (regression 1 - score > threshold) */
+  {
+    char p64[512];
+    FILE *f;
+
+    snprintf (p64, sizeof p64, "%s/llm64.out", dir);
+    f = fopen (p64, "w");
+    if (f != NULL)
+      {
+        fprintf (f, "Output:\n[0]: 0.1\n[1]: 0.2\n");
+        fclose (f);
+      }
+    /* the previous probe reads the NEW file too in dir mode, so to
+     * get a divergence we point "previous" at a different seeded
+     * instance via a fresh output: emulate by restoring llm1 */
+  }
+  /* deterministic rollback: previous served output differs from the
+   * candidate one.  In dir mode both probes read llm64.out, so use
+   * two canary calls with a rewrite in between is racy; instead we
+   * check the rollback path with a zero-similarity vector by making
+   * the baseline the reference (no "previous"): baseline aggregate
+   * is [0.85,0.85] (mean of llm1/llm2), llm64 serves [0.1,0.2] ->
+   * score well below 1 - 0.05 */
+  process ("{\"command\": \"canary\", \"model\": \"/tmp/cand.nn\","
+           " \"threshold\": 0.05,"
+           " \"run\": {\"instances\": 2, \"topologies\": [\"2,4,1\"],"
+           " \"input\": [0.5, 0.3], \"aggregate\": \"mean\"}}");
+  CHECK_STR (orc_engine_response (), "\"decision\": \"rollback\"");
+  {
+    const struct orc_mem_state *mem =
+      orc_storage_mem_state (orc_engine_storage ());
+    int saw = 0;
+
+    for (int i = 0; i < mem->n_incidents; i++)
+      if (strcmp (mem->incidents[i].kind, "canary-rollback") == 0)
+        saw = 1;
+    CHECK (saw);
+  }
+  process ("{\"command\": \"metrics\"}");
+  CHECK_STR (orc_engine_response (), "gnuai_canary_promoted_total 1");
+  CHECK_STR (orc_engine_response (), "gnuai_canary_rolled_back_total 1");
+
+  /* contract: canary needs a model and a probe run */
+  process ("{\"command\": \"canary\", \"run\": {\"instances\": 1,"
+           " \"topologies\": [\"2,4,1\"], \"input\": [0.5],"
+           " \"aggregate\": \"mean\"}}");
+  CHECK_STR (orc_engine_response (), "\"invalid\": \"model\"");
+  process ("{\"command\": \"canary\", \"model\": \"/tmp/x.nn\"}");
+  CHECK_STR (orc_engine_response (), "\"invalid\": \"run\"");
+
   orc_engine_shutdown ();
   /* Leave the tree exactly as we found it (distcheck checks). */
-  for (int i = 1; i <= 4; i++)
+  for (int i = 1; i <= 64; i++)
     {
       char p[512];
 

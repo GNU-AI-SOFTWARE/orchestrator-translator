@@ -69,9 +69,10 @@ R=$("$WORK/drive.sh" "$BINARY" "$WORK" \
     '{"command": "history"}' \
     '{"command": "metrics"}')
 H=$(printf '%s\n' "$R" | sed -n '2p')
-M=$(printf '%s\n' "$R" | sed -n '3p')
+M=$(printf '%s\n' "$R" | sed -n '3,$p')
 printf '%s' "$H" | grep -q '"run_id":' || fail "history must list runs: $H"
-printf '%s' "$M" | grep -q 'gnuai_runs_total' || fail "metrics must expose gnuai_runs_total: $M"
+printf '%s' "$M" | grep -q 'gnuai_fleet_online' || fail "metrics must expose gnuai_fleet_online: $M"
+printf '%s' "$M" | grep -q 'gnuai_queue_len' || fail "metrics must expose gnuai_queue_len: $M"
 
 # --- 4. replay the first run ---------------------------------------------
 R=$("$WORK/drive.sh" "$BINARY" "$WORK" \

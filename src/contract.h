@@ -56,6 +56,7 @@ enum orc_command
     ORC_CMD_CANCEL,       /* {"command": "cancel", "run_id": N} (4.2) */
     ORC_CMD_SCALE,        /* {"command": "scale", "target": N} (4.3) */
     ORC_CMD_AUTOSCALE,    /* {"command": "autoscale", "enabled": b, ...} (4.3) */
+    ORC_CMD_CANARY,       /* {"command": "canary", "model": ..., "run": {...}} (4.4) */
                           /*  + descriptor keys} : the instances     */
                           /*  talk to each other for N rounds, the    */
                           /*  transcript is archived in /db           */
@@ -110,6 +111,8 @@ struct orc_request
     long long shards;
     bool has_model;
     bool has_shards;
+    char previous[512];     /* canary (4.4): model to restore on rollback */
+    bool has_previous;
     /* agent (world agent, docs/PROMPT-world-agent.md) */
     char goal[4097];        /* 1..4096 chars, required */
     size_t goal_len;

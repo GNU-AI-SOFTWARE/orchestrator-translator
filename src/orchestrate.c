@@ -66,6 +66,8 @@ static struct
     int max_online;
     long long idle_timeout;           /* seconds */
     time_t idle_since;                /* last time the engine was busy */
+    long long canary_promoted;        /* phase 4.4 */
+    long long canary_rolled_back;
     enum { RUN_IDLE = 0, RUN_RUNNING, RUN_DONE, RUN_FAILED,
            RUN_CANCELLED } run_state;
     struct orc_descriptor pending;  /* descriptor of the running run */
@@ -1755,8 +1757,27 @@ do_metrics (void)
 
 #define M(...) do { \
     w = snprintf (eng.slot + off, sizeof eng.slot - off, __VA_ARGS__); \
-    if (w < 0 || (size_t) w >= sizeof eng.slot - off) return; \
+    if (w < 0 || (size_t) w >= sizeof eng.slot - off) \
+      { eng.slot_len = off; return; } \
     off += (size_t) w; } while (0)
+  M ("# HELP gnuai_fleet_online Instances of the fleet currently online (phase 4.3)\n"
+     "# TYPE gnuai_fleet_online gauge\n");
+  M ("gnuai_fleet_online %d\n", eng.io.online);
+  M ("# HELP gnuai_fleet_min Autoscaling floor\n"
+     "# TYPE gnuai_fleet_min gauge\n");
+  M ("gnuai_fleet_min %d\n", eng.min_online);
+  M ("# HELP gnuai_fleet_max Autoscaling ceiling\n"
+     "# TYPE gnuai_fleet_max gauge\n");
+  M ("gnuai_fleet_max %d\n", eng.max_online);
+  M ("# HELP gnuai_canary_promoted_total Model canaries promoted (phase 4.4)\n"
+     "# TYPE gnuai_canary_promoted_total counter\n");
+  M ("gnuai_canary_promoted_total %lld\n", eng.canary_promoted);
+  M ("# HELP gnuai_canary_rolled_back_total Model canaries rolled back (phase 4.4)\n"
+     "# TYPE gnuai_canary_rolled_back_total counter\n");
+  M ("gnuai_canary_rolled_back_total %lld\n", eng.canary_rolled_back);
+  M ("# HELP gnuai_queue_len Runs waiting in the FIFO queue (phase 4.2)\n"
+     "# TYPE gnuai_queue_len gauge\n");
+  M ("gnuai_queue_len %d\n", eng.queue_len);
   M ("# HELP gnuai_runs_total Total runs submitted to the scheduler\n"
      "# TYPE gnuai_runs_total counter\n");
   M ("gnuai_runs_total %ld\n", runs);
@@ -1784,18 +1805,6 @@ do_metrics (void)
   M ("# HELP gnuai_instances_online Instances of the last run\n"
      "# TYPE gnuai_instances_online gauge\n");
   M ("gnuai_instances_online %d\n", eng.n_instances);
-  M ("# HELP gnuai_fleet_online Instances of the fleet currently online (phase 4.3)\n"
-     "# TYPE gnuai_fleet_online gauge\n");
-  M ("gnuai_fleet_online %d\n", eng.io.online);
-  M ("# HELP gnuai_fleet_min Autoscaling floor\n"
-     "# TYPE gnuai_fleet_min gauge\n");
-  M ("gnuai_fleet_min %d\n", eng.min_online);
-  M ("# HELP gnuai_fleet_max Autoscaling ceiling\n"
-     "# TYPE gnuai_fleet_max gauge\n");
-  M ("gnuai_fleet_max %d\n", eng.max_online);
-  M ("# HELP gnuai_queue_len Runs waiting in the FIFO queue (phase 4.2)\n"
-     "# TYPE gnuai_queue_len gauge\n");
-  M ("gnuai_queue_len %d\n", eng.queue_len);
   {
     long long aruns = 0, aturns = 0;
 
@@ -1828,6 +1837,8 @@ do_metrics (void)
 static void
 do_shard_llm (const struct orc_request *req)
 {
+  /* phase 4.3: the shards need their /llm nodes online */
+  ensure_online (req->shards > 0 ? (int) req->shards : 1);
   static char text[ORC_INST_TEXT_MAX];
   long long nshards;
   int ids[ORC_LLM_MAX_NEW + ORC_MAX_INPUT];
@@ -2046,6 +2057,8 @@ too_long:
 static void
 do_shard (const struct orc_request *req)
 {
+  /* phase 4.3: the shards need their /llm nodes online */
+  ensure_online (req->shards > 0 ? (int) req->shards : 1);
   static char text[ORC_INST_TEXT_MAX];
   double cur[ORC_MAX_INPUT];
   double out[ORC_MAX_OUTPUT];
@@ -2448,6 +2461,245 @@ do_autolearn (const struct orc_request *req)
  *  journal for cancellations (/db has insert/select only, never
  *  update or delete).
  * ------------------------------------------------------------------- */
+
+/* ---------------------------------------------------------------------
+ *  Phase 4.4 — model canary: deploy a candidate model on 1/N of the
+ *  fleet, score it against the current fleet (cosine similarity of
+ *  the outputs, the A4-style agreement score), promote it everywhere
+ *  when the regression is within the threshold, roll back otherwise.
+ *  The decision is journaled as an incident ("canary-promote" /
+ *  "canary-rollback") and both probe runs are persisted as run rows.
+ * ------------------------------------------------------------------- */
+
+/* Load MODEL on instance ID and probe it with the input vector of
+ * DESC in ONE session (begin / write load / write input / read /
+ * end) — the same shape as the scheduler's try_instance. */
+static int
+canary_probe_model (int id, const char *model,
+                    const struct orc_descriptor *desc,
+                    double *out, int *n_out)
+{
+  struct orc_inst inst;
+  char input_line[ORC_MAX_INPUT * 16 + 2];
+  char load_line[600];
+  char text[ORC_INST_TEXT_MAX];
+  long len;
+
+  if (orc_neuron_input_line (desc->input, desc->n_input, input_line,
+                             sizeof input_line) == 0)
+    return -1;
+  snprintf (load_line, sizeof load_line, "load %s", model);
+  if (orc_inst_begin (&eng.io, id, &inst) < 0)
+    return -1;
+  if (orc_inst_write (&inst, load_line) < 0
+      || orc_inst_write (&inst, input_line) < 0)
+    {
+      orc_inst_end (&inst);
+      return -1;
+    }
+  len = orc_inst_read (&inst, text, sizeof text);
+  orc_inst_end (&inst);
+  if (len < 0)
+    return -1;
+  text[len < (long) sizeof text ? len : (long) sizeof text - 1] = '\0';
+  *n_out = orc_neuron_parse_outputs (text, (size_t) len, out,
+                                     ORC_MAX_OUTPUT);
+  return *n_out > 0 ? 0 : -1;
+}
+
+/* Load MODEL on instance ID only (promote/rollback deployment). */
+static int
+canary_load (int id, const char *model)
+{
+  struct orc_inst inst;
+  char text[ORC_INST_TEXT_MAX];
+  char line[600];
+  long len;
+
+  if (orc_inst_begin (&eng.io, id, &inst) < 0)
+    return -1;
+  snprintf (line, sizeof line, "load %s", model);
+  if (orc_inst_write (&inst, line) < 0)
+    {
+      orc_inst_end (&inst);
+      return -1;
+    }
+  len = orc_inst_read (&inst, text, sizeof text);
+  orc_inst_end (&inst);
+  return len >= 0 ? 0 : -1;
+}
+
+/* {"command": "canary", "model": "/path/candidate.nn", "previous":
+ *  "/path/current.nn", "threshold": 0.05, "run": {...probe...}} —
+ *  synchronous, runs under eng.lock. */
+static void
+do_canary (const struct orc_request *req)
+{
+  static struct orc_sched_result sched;   /* 135 KiB: off the stack */
+  struct orc_aggregate agg;
+  struct orc_run_row row;
+  struct orc_inst_row irow;
+  struct orc_incident_row inc;
+  long long base_id = 0, can_id = 0, iid = 0;
+  double cout[ORC_MAX_OUTPUT];
+  int cn = 0;
+  double score;
+  double threshold = req->has_threshold ? req->threshold : 0.05;
+  bool promote;
+  int canary_id;
+  int w;
+
+  /* 1. baseline: the probe descriptor as a normal run on the fleet
+   *    (current production configuration). */
+  row.descriptor = req->desc.raw;
+  row.aggregate_strategy = req->desc.aggregate;
+  if (orc_storage_write_run (eng.storage, &row, &base_id) != ORC_ST_OK
+      || orc_scheduler_run (&eng.io, eng.storage, &req->desc, base_id,
+                            &sched, NULL, NULL) < 0
+      || orc_aggregate (req->desc.aggregate, &sched, &agg) < 0)
+    {
+      w = snprintf (eng.slot, sizeof eng.slot,
+                    "{\"command\": \"canary\", \"error\": \"baseline-failed\"}");
+      eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
+      return;
+    }
+  persist_scored_instances (base_id, &req->desc, &sched, &agg);
+
+  /* 2. reference output: when "previous" is given, probe the PREVIOUS
+   *    model on the canary instance itself (deterministic comparison
+   *    of the two models on the same input); otherwise the baseline
+   *    fleet aggregate is the reference. */
+  canary_id = eng.io.online > 0 ? eng.io.online : 1;
+  {
+    double ref[ORC_MAX_OUTPUT];
+    int rn = 0;
+
+    if (req->has_previous)
+      {
+        if (canary_probe_model (canary_id, req->previous, &req->desc,
+                                ref, &rn) < 0)
+          {
+            w = snprintf (eng.slot, sizeof eng.slot,
+                          "{\"command\": \"canary\", \"error\": \"previous-failed\"}");
+            eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
+                             ? (size_t) w : 0;
+            return;
+          }
+        memcpy (agg.out, ref, (size_t) rn * sizeof *ref);
+        agg.n = rn;
+      }
+  }
+
+  /* 3. canary: the candidate model on ONE instance (1/N of the
+   *    online fleet), probed with the same input. */
+  if (canary_probe_model (canary_id, req->model, &req->desc,
+                          cout, &cn) < 0)
+    {
+      w = snprintf (eng.slot, sizeof eng.slot,
+                    "{\"command\": \"canary\", \"error\": \"canary-failed\"}");
+      eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
+      return;
+    }
+  /* persist the canary probe as its own 1-instance run row */
+  {
+    char craw[ORC_MAX_LINE];
+    int cw = snprintf (craw, sizeof craw,
+                       "{\"instances\": 1, \"topologies\": [\"canary:%s\"],"
+                       " \"input\": [", req->model);
+    /* keep it simple: the raw probe descriptor is not reused, the
+     * canary row carries the model name as topology */
+    if (cw > 0 && (size_t) cw < sizeof craw)
+      {
+        char inbuf[ORC_MAX_INPUT * 16 + 2];
+        size_t off = (size_t) cw;
+
+        if (orc_storage_json_vector (req->desc.input, req->desc.n_input,
+                                     inbuf, sizeof inbuf) > 0)
+          off += (size_t) snprintf (craw + off, sizeof craw - off,
+                                    "%s], \"aggregate\": \"%s\"}",
+                                    inbuf, req->desc.aggregate);
+        row.descriptor = craw;
+        row.aggregate_strategy = req->desc.aggregate;
+        if (orc_storage_write_run (eng.storage, &row, &can_id) == ORC_ST_OK)
+          {
+            char outbuf[ORC_MAX_OUTPUT * 16 + 4];
+            char topo[600];
+
+            irow.run_id = can_id;
+            snprintf (topo, sizeof topo, "canary:%s", req->model);
+            irow.topology = topo;
+            orc_storage_json_vector (req->desc.input, req->desc.n_input,
+                                     inbuf, sizeof inbuf);
+            irow.input = inbuf;
+            orc_storage_json_vector (cout, cn, outbuf, sizeof outbuf);
+            irow.output = outbuf;
+            irow.status = "ok";
+            irow.has_score = true;
+            irow.score = 1.0;
+            orc_storage_write_instance (eng.storage, &irow, &iid);
+          }
+      }
+  }
+
+  /* 4. score and decision.  The A4-style agreement score here is
+   *    1 - max|candidate - reference|  over the common output dims
+   *    (0 when the output sizes differ): 1.0 = identical behaviour,
+   *    a regression of more than THRESHOLD rolls back. */
+  {
+    int n = cn < agg.n ? cn : agg.n;
+    double maxd = 0;
+
+    score = 0;
+    if (cn == agg.n && n > 0)
+      {
+        for (int i = 0; i < n; i++)
+          {
+            double d = cout[i] - agg.out[i];
+
+            if (d < 0)
+              d = -d;
+            if (d > maxd)
+              maxd = d;
+          }
+        score = 1.0 - maxd;
+        if (score < 0)
+          score = 0;
+      }
+  }
+  promote = score >= 1.0 - threshold;
+
+  /* 5. promote: candidate on every online instance; rollback:
+   *    previous model back on the canary instance */
+  if (promote)
+    {
+      int n = eng.io.online > 0 ? eng.io.online : 1;
+
+      for (int id = 1; id <= n; id++)
+        canary_load (id, req->model);
+      eng.canary_promoted++;
+    }
+  else
+    {
+      if (req->has_previous)
+        canary_load (canary_id, req->previous);
+      eng.canary_rolled_back++;
+    }
+
+  /* 6. journal the decision */
+  inc.run_id = can_id;
+  inc.instance_id = 0;
+  inc.kind = promote ? "canary-promote" : "canary-rollback";
+  orc_storage_write_incident (eng.storage, &inc, NULL);
+
+  w = snprintf (eng.slot, sizeof eng.slot,
+                "{\"command\": \"canary\", \"decision\": \"%s\", "
+                "\"score\": %.6f, \"threshold\": %.3f, "
+                "\"baseline_run\": %lld, \"canary_run\": %lld, "
+                "\"baseline_confidence\": %.3f, \"canary_instance\": %d}",
+                promote ? "promote" : "rollback", score, threshold,
+                base_id, can_id, agg.confidence, canary_id);
+  eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
+}
 
 /* ---------------------------------------------------------------------
  *  Phase 4.3 — autoscaling: the online fleet follows the load.
@@ -2988,6 +3240,8 @@ orc_engine_init (const struct orc_config *cfg)
     eng.min_online = eng.max_online;
   eng.idle_timeout = cfg->idle_timeout > 0 ? cfg->idle_timeout : 30;
   eng.idle_since = time (NULL);
+  eng.canary_promoted = 0;
+  eng.canary_rolled_back = 0;
   eng.autolearn = false;
   eng.autolearn_threshold = 0.8;
   eng.autolearn_count = 0;
@@ -3137,6 +3391,13 @@ orc_engine_process_line (const char *line, size_t len)
     case ORC_CMD_CANCEL:
       /* do_cancel takes the lock itself. */
       do_cancel (req.run_id);
+      return 0;
+
+    case ORC_CMD_CANARY:
+      /* Synchronous meta-operation, like conversation: NO lock here —
+       * the helpers it calls (persist_scored_instances) take
+       * eng.lock themselves. */
+      do_canary (&req);
       return 0;
 
     case ORC_CMD_AGENT:

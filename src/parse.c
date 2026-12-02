@@ -148,6 +148,8 @@ orc_parse (const char *line, size_t len,
             req->command = ORC_CMD_SCALE;
           else if (strcmp (c, "autoscale") == 0)
             req->command = ORC_CMD_AUTOSCALE;
+          else if (strcmp (c, "canary") == 0)
+            req->command = ORC_CMD_CANARY;
           else
             {
               req->invalid = ORC_INVALID_VALUE;
@@ -316,6 +318,28 @@ orc_parse (const char *line, size_t len,
               set_detail (req, "target");
               return;
             }
+        }
+      else if (strcmp (keybuf, "previous") == 0)
+        {
+          /* canary (4.4): {"command": "canary", "previous": "/path.nn"} */
+          const char *m;
+          size_t mlen = 0;
+
+          m = parse_string (&sc, &mlen);
+          if (m == NULL)
+            {
+              req->invalid = ORC_INVALID_JSON;
+              return;
+            }
+          if (mlen >= sizeof req->previous)
+            {
+              req->invalid = ORC_INVALID_TOOLONG;
+              set_detail (req, "previous");
+              return;
+            }
+          memcpy (req->previous, m, mlen);
+          req->previous[mlen] = '\0';
+          req->has_previous = true;
         }
       else if (strcmp (keybuf, "model") == 0)
         {
@@ -621,8 +645,19 @@ orc_parse (const char *line, size_t len,
            * its descriptor in a nested "run". */
           if ((req->command == ORC_CMD_FETCH_RUN && have_run && have_url)
               || (req->command == ORC_CMD_CONVERSATION && have_run)
-              || (req->command == ORC_CMD_SHARD && have_run))
+              || (req->command == ORC_CMD_SHARD && have_run)
+              || (req->command == ORC_CMD_CANARY && have_run && req->has_model))
             return;
+          /* name the missing piece for canary: a probe run without
+           * a model is a missing "model" field */
+          if (req->command == ORC_CMD_CANARY && have_run)
+            {
+              req->command = ORC_CMD_INVALID;
+              req->invalid = ORC_INVALID_FIELD;
+              set_detail (req, "model");
+              return;
+            }
+          req->command = ORC_CMD_INVALID;
           req->invalid = ORC_INVALID_KEY;
           set_detail (req, "command");
           return;
@@ -669,6 +704,13 @@ orc_parse (const char *line, size_t len,
           req->command = ORC_CMD_INVALID;
           req->invalid = ORC_INVALID_FIELD;
           set_detail (req, "autoscale");
+          return;
+        }
+      if (req->command == ORC_CMD_CANARY && (!have_run || !req->has_model))
+        {
+          req->command = ORC_CMD_INVALID;
+          req->invalid = ORC_INVALID_FIELD;
+          set_detail (req, req->has_model ? "run" : "model");
           return;
         }
       return;                       /* STATUS/RESULT/FETCH/REPLAY/HISTORY */
