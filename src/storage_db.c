@@ -498,7 +498,8 @@ orc_db_write_incident (struct orc_db *db, const struct orc_incident_row *row,
 enum orc_storage_status
 orc_db_select (struct orc_db *db, const char *table,
                const char *where_col, const char *where_val,
-               long limit, char *out, size_t cap, long *count)
+               long limit, bool order_desc, char *out, size_t cap,
+               long *count)
 {
   static char resp[256u * 1024u];
   char line[512];
@@ -551,9 +552,25 @@ orc_db_select (struct orc_db *db, const char *table,
         goto out;
       n += (size_t) w;
     }
-  w = snprintf (line + n, sizeof line - n, ", \"limit\": %ld}", limit);
+  w = snprintf (line + n, sizeof line - n, ", \"limit\": %ld", limit);
   if (w < 0 || (size_t) w >= sizeof line - n)
     goto out;
+  n += (size_t) w;
+  if (order_desc)
+    {
+      w = snprintf (line + n, sizeof line - n,
+                    ", \"order\": \"id DESC\"}");
+      if (w < 0 || (size_t) w >= sizeof line - n)
+        goto out;
+      n += (size_t) w;
+    }
+  else
+    {
+      w = snprintf (line + n, sizeof line - n, "}");
+      if (w < 0 || (size_t) w >= sizeof line - n)
+        goto out;
+      n += (size_t) w;
+    }
 
   if (db_roundtrip (db, line, resp, sizeof resp) < 0)
     {

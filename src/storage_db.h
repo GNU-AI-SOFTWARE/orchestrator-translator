@@ -57,7 +57,7 @@ enum orc_storage_status orc_db_select (struct orc_db *db,
                                       const char *table,
                                       const char *where_col,
                                       const char *where_val,
-                                      long limit,
+                                      long limit, bool order_desc,
                                       char *out, size_t cap,
                                       long *count);
 

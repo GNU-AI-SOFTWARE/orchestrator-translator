@@ -523,6 +523,30 @@ orc_parse (const char *line, size_t len,
             req->agent_fleet = atoll (numbuf);
           }
         }
+      else if (strcmp (keybuf, "budget") == 0)
+        {
+          /* agent v3 (4.5): "budget": N — compute budget in bytes */
+          size_t v0, v1;
+
+          if (skip_value (&sc, &v0, &v1) < 0)
+            {
+              req->invalid = ORC_INVALID_JSON;
+              return;
+            }
+          {
+            char numbuf[24];
+
+            if (v1 - v0 >= sizeof numbuf)
+              {
+                req->invalid = ORC_INVALID_TYPE;
+                set_detail (req, "budget");
+                return;
+              }
+            memcpy (numbuf, sc.s + v0, v1 - v0);
+            numbuf[v1 - v0] = '\0';
+            req->agent_budget = atoll (numbuf);
+          }
+        }
       else if (strcmp (keybuf, "rounds") == 0)
         {
           /* conversation: {"command": "conversation", "rounds": N, ...} */

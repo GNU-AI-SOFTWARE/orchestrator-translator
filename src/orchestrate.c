@@ -1760,6 +1760,24 @@ do_metrics (void)
     if (w < 0 || (size_t) w >= sizeof eng.slot - off) \
       { eng.slot_len = off; return; } \
     off += (size_t) w; } while (0)
+  /* World-agent metrics FIRST: the slot is capped, so anything appended
+   * at the tail would be truncated (the agent block used to be last and
+   * its counters were unreachable on the VM). */
+  {
+    long long aruns = 0, aturns = 0, abudget = 0;
+
+    orc_agent_stats (&aruns, &aturns, &abudget);
+    M ("# HELP gnuai_agent_runs_total World-agent sessions started\n"
+       "# TYPE gnuai_agent_runs_total counter\n");
+    M ("gnuai_agent_runs_total %lld\n", aruns);
+    M ("# HELP gnuai_agent_turns_total World-agent LLM turns executed\n"
+       "# TYPE gnuai_agent_turns_total counter\n");
+    M ("gnuai_agent_turns_total %lld\n", aturns);
+    M ("# HELP gnuai_agent_budget_exceeded_total Agent sessions stopped "
+       "on the compute budget (phase 4.5)\n"
+       "# TYPE gnuai_agent_budget_exceeded_total counter\n");
+    M ("gnuai_agent_budget_exceeded_total %lld\n", abudget);
+  }
   M ("# HELP gnuai_fleet_online Instances of the fleet currently online (phase 4.3)\n"
      "# TYPE gnuai_fleet_online gauge\n");
   M ("gnuai_fleet_online %d\n", eng.io.online);
@@ -1805,17 +1823,6 @@ do_metrics (void)
   M ("# HELP gnuai_instances_online Instances of the last run\n"
      "# TYPE gnuai_instances_online gauge\n");
   M ("gnuai_instances_online %d\n", eng.n_instances);
-  {
-    long long aruns = 0, aturns = 0;
-
-    orc_agent_stats (&aruns, &aturns);
-    M ("# HELP gnuai_agent_runs_total World-agent sessions started\n"
-       "# TYPE gnuai_agent_runs_total counter\n");
-    M ("gnuai_agent_runs_total %lld\n", aruns);
-    M ("# HELP gnuai_agent_turns_total World-agent LLM turns executed\n"
-       "# TYPE gnuai_agent_turns_total counter\n");
-    M ("gnuai_agent_turns_total %lld\n", aturns);
-  }
 #undef M
   eng.slot_len = off;
 }
@@ -3099,8 +3106,11 @@ orc_engine_recover (void)
   if (!eng.valid || eng.storage == NULL)
     return 0;
 
-  st = orc_storage_select (eng.storage, "runs", NULL, NULL, 128,
-                           rows, sizeof rows, &count);
+  /* Most recent runs first: a run interrupted by the crash is always
+   * among the newest rows, never hidden behind old history (the /db
+   * select supports "order": "id DESC" since the 4.5 robustness pass). */
+  st = orc_storage_select_desc (eng.storage, "runs", NULL, NULL, 128,
+                                rows, sizeof rows, &count);
   if (st != ORC_ST_OK)
     return 0;                         /* empty or transport: nothing */
 

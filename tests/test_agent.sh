@@ -198,6 +198,33 @@ printf '%s' "$S" | grep -q 'idle' \
 [ "$(wc -l < "$WORK/llm1.in" | tr -d ' ')" = 1 ] \
     || fail "the plain sh snippet must have appended one line to llm1.in"
 
+# --- 7. Phase 4.5 world-agent v3: compute budget -------------------------
+# 7a. A tiny budget stops a looping session with budget_exceeded.
+reset_instance
+printf 'Agent:\n{"tool": "status", "args": {}}\n' > "$WORK/resp1"
+cp "$WORK/resp1" "$WORK/resp2"
+cp "$WORK/resp1" "$WORK/resp3"
+R=$(agent '{"command": "agent", "goal": "loop", "max_turns": 8, "budget": 200}')
+printf '%s' "$R" | grep -q '"state": "budget_exceeded"' \
+    || fail "tiny budget must stop the session with budget_exceeded: $R"
+printf '%s' "$R" | grep -q '"budget": 200' \
+    || fail "the budget must be reported: $R"
+printf '%s' "$R" | grep -q '"spent": ' \
+    || fail "the spent bytes must be reported: $R"
+# 7b. A generous budget lets the session finish normally.
+reset_instance
+printf 'Agent:\n{"answer": "pong"}\n' > "$WORK/resp1"
+R=$(agent '{"command": "agent", "goal": "ping", "budget": 65536}')
+printf '%s' "$R" | grep -q '"state": "done"' \
+    || fail "generous budget must not stop the session: $R"
+# 7c. Out-of-range budget is rejected by the contract.
+R=$(agent '{"command": "agent", "goal": "x", "budget": 999999999999}')
+printf '%s' "$R" | grep -q '"invalid"' \
+    || fail "budget above 64 MiB must be invalid: $R"
+R=$(agent '{"command": "agent", "goal": "x", "budget": -5}')
+printf '%s' "$R" | grep -q '"invalid"' \
+    || fail "negative budget must be invalid: $R"
+
 if [ "$FAIL" = 0 ]; then
     say "test_agent: OK"
     exit 0

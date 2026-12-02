@@ -23,7 +23,14 @@ int orc_agent_run (struct orc_instio *io, struct orc_storage *st,
                    const struct orc_request *req,
                    char *slot, size_t cap);
 
+/* World-agent v3 (phase 4.5) compute-budget bounds, in bytes: the
+ * budget covers all LLM I/O (prompts written + states read) plus tool
+ * results of one session. */
+#define ORC_AGENT_DEFAULT_BUDGET (1024LL * 1024)        /* 1 MiB */
+#define ORC_AGENT_MAX_BUDGET (64LL * 1024 * 1024)       /* 64 MiB */
+
 /* E5 metrics: agent session counters. */
-void orc_agent_stats (long long *runs, long long *turns);
+void orc_agent_stats (long long *runs, long long *turns,
+                      long long *budget_exceeded);
 
 #endif /* ORC_AGENT_H */

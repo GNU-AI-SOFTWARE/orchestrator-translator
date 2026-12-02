@@ -27,6 +27,13 @@ One JSON line on `/orchestrate`:
   `"shell"`) → `{"invalid": "value"}`.
 - `max_turns` — 1..64, default 16.  `max_turns > 64` → invalid.
 - `instance` — 1..64, default 1 (the `/llm<N>` the agent talks to).
+- `budget` — world-agent v3 (phase 4.5): compute budget in bytes,
+  default 1 MiB, cap 64 MiB (out of range → `{"invalid": "value"}` on
+  `budget`).  It covers all LLM I/O (prompts written + states read)
+  plus tool results of the session; when exceeded the session stops
+  with `"state": "budget_exceeded"` and the response reports
+  `"budget"` and `"spent"`.  Metric
+  `gnuai_agent_budget_exceeded_total`.
 - `fleet` — world-agent v2: 1..64, default 1.  The prompt is written to
   `/llm1..N`, every state is read back, and the **majority Agent: line
   wins the turn** (exact match, tie → lowest instance id).  The

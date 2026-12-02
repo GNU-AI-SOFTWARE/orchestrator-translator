@@ -124,6 +124,9 @@ struct orc_request
     long long agent_instance; /* 0 = unset (default 1), >= 1 */
     long long agent_fleet;    /* world-agent v2: 0 = unset (default 1),
                                  1..ORC_MAX_INSTANCES /llm nodes vote */
+    long long agent_budget;   /* world-agent v3 (4.5): compute budget in
+                                 bytes over LLM I/O + tool results;
+                                 0 = unset (default), 1..64 MiB */
     /* phase 4.3: autoscaling */
     bool has_target;            /* scale: "target": N (required) */
     long long scale_target;

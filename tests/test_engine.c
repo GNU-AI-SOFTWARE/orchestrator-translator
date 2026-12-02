@@ -688,6 +688,45 @@ main (void)
   process ("{\"command\": \"canary\", \"model\": \"/tmp/x.nn\"}");
   CHECK_STR (orc_engine_response (), "\"invalid\": \"run\"");
 
+
+
+  /* 5b. orc_storage_select_desc: most recent runs first (4.5
+   * robustness: crash recovery must see the newest rows). */
+  {
+    char rows[4096];
+    long cnt = 0;
+    struct orc_run_row r1, r2;
+    long long id1 = 0, id2 = 0;
+
+    memset (&r1, 0, sizeof r1);
+    memset (&r2, 0, sizeof r2);
+    r1.descriptor = "{\"instances\": 1, \"topologies\": [\"1,1\"], "
+                    "\"input\": [0], \"aggregate\": \"mean\"}";
+    r1.aggregate_strategy = "mean";
+    r2.descriptor = r1.descriptor;
+    r2.aggregate_strategy = "mean";
+    CHECK (orc_storage_write_run (orc_engine_storage (), &r1, &id1)
+           == ORC_ST_OK);
+    CHECK (orc_storage_write_run (orc_engine_storage (), &r2, &id2)
+           == ORC_ST_OK);
+    CHECK (id2 > id1);
+    CHECK (orc_storage_select_desc (orc_engine_storage (), "runs",
+                                   NULL, NULL, 1, rows, sizeof rows,
+                                   &cnt) == ORC_ST_OK);
+    {
+      char want[32];
+
+      snprintf (want, sizeof want, "\"id\": %lld", id2);
+      CHECK (strstr (rows, want) != NULL);   /* newest first */
+      CHECK (cnt == 1);
+    }
+    CHECK (orc_storage_select (orc_engine_storage (), "runs",
+                               NULL, NULL, 1, rows, sizeof rows,
+                               &cnt) == ORC_ST_OK);
+    CHECK (strstr (rows, "\"id\": 1") != NULL);  /* oldest first */
+  }
+
+
   orc_engine_shutdown ();
   /* Leave the tree exactly as we found it (distcheck checks). */
   for (int i = 1; i <= 64; i++)

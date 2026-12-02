@@ -184,7 +184,7 @@ mem_write_training (struct orc_storage *st, const struct orc_training_row *row,
 static enum orc_storage_status
 mem_select (struct orc_storage *st, const char *table,
             const char *where_col, const char *where_val, long limit,
-            char *out, size_t cap, long *count)
+            bool order_desc, char *out, size_t cap, long *count)
 {
   struct orc_mem_state *m = &st->mem;
   size_t len = 0;
@@ -192,8 +192,9 @@ mem_select (struct orc_storage *st, const char *table,
 
   if (strcmp (table, "runs") == 0)
     {
-      for (int i = 0; i < m->n_runs && n < limit; i++)
+      for (int k = 0; k < m->n_runs && n < limit; k++)
         {
+          int i = order_desc ? m->n_runs - 1 - k : k;
           char idbuf[24];
 
           snprintf (idbuf, sizeof idbuf, "%lld", m->last_run_id - m->n_runs + 1 + i);
@@ -421,16 +422,35 @@ orc_storage_write_aggregator (struct orc_storage *st,
   return mem_write_aggregator (st, row, id);
 }
 
+static enum orc_storage_status
+orc_storage_select_v (struct orc_storage *st, const char *table,
+                      const char *where_col, const char *where_val,
+                      long limit, bool order_desc,
+                      char *out, size_t cap, long *count)
+{
+  if (st->mode == 1)
+    return orc_db_select (&st->db, table, where_col, where_val, limit,
+                          order_desc, out, cap, count);
+  return mem_select (st, table, where_col, where_val, limit, order_desc,
+                     out, cap, count);
+}
+
 enum orc_storage_status
 orc_storage_select (struct orc_storage *st, const char *table,
                     const char *where_col, const char *where_val,
                     long limit, char *out, size_t cap, long *count)
 {
-  if (st->mode == 1)
-    return orc_db_select (&st->db, table, where_col, where_val, limit,
-                          out, cap, count);
-  return mem_select (st, table, where_col, where_val, limit, out, cap,
-                     count);
+  return orc_storage_select_v (st, table, where_col, where_val, limit,
+                               false, out, cap, count);
+}
+
+enum orc_storage_status
+orc_storage_select_desc (struct orc_storage *st, const char *table,
+                         const char *where_col, const char *where_val,
+                         long limit, char *out, size_t cap, long *count)
+{
+  return orc_storage_select_v (st, table, where_col, where_val, limit,
+                               true, out, cap, count);
 }
 
 const struct orc_mem_state *

@@ -46,14 +46,17 @@ static const char *const agent_tools[] = {
 
 static long long agent_runs_total;
 static long long agent_turns_total;
+static long long agent_budget_exceeded_total;
 
 void
-orc_agent_stats (long long *runs, long long *turns)
+orc_agent_stats (long long *runs, long long *turns, long long *budget_exceeded)
 {
   if (runs)
     *runs = agent_runs_total;
   if (turns)
     *turns = agent_turns_total;
+  if (budget_exceeded)
+    *budget_exceeded = agent_budget_exceeded_total;
 }
 
 static bool
@@ -537,6 +540,9 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
                                            : AGENT_DEFAULT_TURNS;
   int instance = req->agent_instance > 0 ? (int) req->agent_instance : 1;
   int fleet = req->agent_fleet > 0 ? (int) req->agent_fleet : 1;
+  long long budget = req->agent_budget > 0 ? req->agent_budget
+                                           : ORC_AGENT_DEFAULT_BUDGET;
+  long long spent = 0;   /* v3: bytes of LLM I/O + tool results so far */
   int winner_votes = 0;
   long long run_id = 0;
   const char *state_str = "max_turns";
@@ -558,6 +564,9 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
   if (req->agent_fleet > ORC_MAX_INSTANCES)
     return (int) orc_response_invalid (slot, cap, ORC_INVALID_VALUE,
                                        "fleet");
+  if (req->agent_budget < 0 || req->agent_budget > ORC_AGENT_MAX_BUDGET)
+    return (int) orc_response_invalid (slot, cap, ORC_INVALID_VALUE,
+                                       "budget");
   for (int i = 0; i < req->n_tools; i++)
     if (!in_allowlist (req->tools[i]))
       return (int) orc_response_invalid (slot, cap, ORC_INVALID_VALUE,
@@ -639,6 +648,9 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
                     const char *faj = agent_section (state, (size_t) flen,
                                                      &faj_len);
 
+                    /* v3 budget: LLM I/O of this instance counts */
+                    spent += (long long) w + flen;
+
                     if (faj != NULL && faj_len < sizeof votes[0])
                       {
                         memcpy (votes[nvotes], faj, faj_len);
@@ -673,6 +685,15 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
         aj = votes[winner];
         aj_len = strlen (votes[winner]);
       }
+
+      /* v3 budget: stop before running any tool once the LLM I/O alone
+       * has exceeded the compute budget */
+      if (spent > budget)
+        {
+          state_str = "budget_exceeded";
+          agent_budget_exceeded_total++;
+          break;
+        }
 
       /* (d) parse the winning Agent: json line */
 
@@ -782,6 +803,16 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
             state_str = "error";
             break;
           }
+
+        /* v3 budget: the tool result counts too; stop the session once
+         * the budget is exceeded (no further turns) */
+        spent += (long long) strlen (toolres);
+        if (spent > budget)
+          {
+            state_str = "budget_exceeded";
+            agent_budget_exceeded_total++;
+            break;
+          }
       }
     }
   if (turns > (int) max_turns)
@@ -817,9 +848,10 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
                   "{\"run_id\": %lld, \"state\": \"%s\", \"agent\": "
                   "{\"goal\": \"%s\", \"instance\": %d, \"fleet\": %d, "
                   "\"votes\": %d, \"turns\": %d, "
+                  "\"budget\": %lld, \"spent\": %lld, "
                   "\"trace\": [%s], \"answer\": \"%s\"}}",
                   run_id, state_str, req->goal, instance, fleet,
-                  winner_votes, turns, trace, answer);
+                  winner_votes, turns, budget, spent, trace, answer);
     if (w < 0 || (size_t) w >= cap)
       {
         /* trace too big for the slot: retry with a compact trace */
@@ -827,9 +859,10 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
                       "{\"run_id\": %lld, \"state\": \"%s\", \"agent\": "
                       "{\"goal\": \"%s\", \"instance\": %d, \"fleet\": %d, "
                       "\"votes\": %d, \"turns\": %d, "
+                      "\"budget\": %lld, \"spent\": %lld, "
                       "\"answer\": \"%s\"}}",
                       run_id, state_str, req->goal, instance, fleet,
-                      winner_votes, turns, answer);
+                      winner_votes, turns, budget, spent, answer);
         if (w < 0 || (size_t) w >= cap)
           return (int) orc_response_invalid (slot, cap, ORC_INVALID_TOOLONG,
                                              "agent");

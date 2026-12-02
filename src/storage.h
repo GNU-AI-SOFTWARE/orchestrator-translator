@@ -123,6 +123,17 @@ enum orc_storage_status orc_storage_select (struct orc_storage *st,
                                             char *out, size_t cap,
                                             long *count);
 
+/* Same select, but rows come back most-recent-first ("order": "id
+ * DESC" on the /db wire): crash recovery scans the newest runs first,
+ * so a pending run is never hidden behind thousands of old ones. */
+enum orc_storage_status orc_storage_select_desc (struct orc_storage *st,
+                                                 const char *table,
+                                                 const char *where_col,
+                                                 const char *where_val,
+                                                 long limit,
+                                                 char *out, size_t cap,
+                                                 long *count);
+
 /* --- In-memory backend introspection (unit tests only) ------------- */
 struct orc_mem_state
   {

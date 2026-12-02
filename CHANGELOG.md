@@ -20,6 +20,23 @@ par un bump de `version`.
 
 ### Ajouté (post-0.1.2)
 
+- **Phase 4.5 — world-agent v3 : budget de calcul** : `{"command":
+  "agent", ..., "budget": N}` (octets, défaut 1 MiB, plafond 64 MiB,
+  hors plage → `{"invalid": "budget"}`).  Le budget couvre tous les
+  I/O LLM (prompts écrits + états lus) et les résultats d'outils de la
+  session ; au dépassement la session s'arrête avec `"state":
+  "budget_exceeded"` et la réponse rapporte `"budget"`/`"spent"`.
+  Nouvelle métrique `gnuai_agent_budget_exceeded_total`.  Tests :
+  `test_agent.sh` (budget 200 → budget_exceeded, budget 65536 → done,
+  hors plage → invalid), `test_agent_e2e.sh` (commande sur le nœud +
+  métrique), `test_engine` (select DESC).
+- **Robustesse recovery (4.2)** : `orc_engine_recover` scanne désormais
+  les runs les plus récents d'abord (`"order": "id DESC"`) — un run
+  interrompu n'est plus noyé derrière > 128 runs d'historique.
+- **Fix** : le bloc de métriques agent était en queue de `do_metrics`
+  et tronqué par le cap du slot sur la VM ; il est émis en premier
+  (comme les métriques canary).
+
 - **Phase 4.4 — canary de modèles** : `{"command": "canary", "model":
   "/path/candidate.nn", "previous": "/path/current.nn", "threshold":
   0.05, "run": {...sonde...}}`.  Run baseline sur la flotte, sonde du

@@ -40,6 +40,24 @@ if [ -e /llm1 ]; then
     [ -n "$S" ] || fail "llm-say.sh /llm1 ping returned an empty state: $S"
 fi
 
+# --- 2c. Phase 4.5 world-agent v3: compute budget reported, cap enforced -
+R=$("$(dirname "$0")/../scripts/gnuai.sh" /orchestrate \
+        '{"command": "agent", "goal": "budget check", "max_turns": 4, "budget": 1048576}')
+printf '%s' "$R" | grep -q '"budget": 1048576' \
+    || fail "the compute budget must be reported: $R"
+printf '%s' "$R" | grep -q '"spent": ' \
+    || fail "the spent bytes must be reported: $R"
+case "$R" in
+    *'"invalid"'*) fail "a 1 MiB budget must be accepted: $R" ;;
+esac
+R=$("$(dirname "$0")/../scripts/gnuai.sh" /orchestrate \
+        '{"command": "agent", "goal": "x", "budget": 999999999999}')
+printf '%s' "$R" | grep -q '"invalid"' \
+    || fail "budget above 64 MiB must be invalid on the node: $R"
+M=$("$(dirname "$0")/../scripts/gnuai.sh" /orchestrate '{"command": "metrics"}')
+printf '%s' "$M" | grep -q 'gnuai_agent_budget_exceeded_total' \
+    || fail "metrics must expose gnuai_agent_budget_exceeded_total: $M"
+
 # --- 3. Same command over gnuai-api (loopback only) ---------------------
 if [ -n "${GNUAI_API_PORT:-}" ]; then
     command -v curl >/dev/null 2>&1 || {
