@@ -18,6 +18,13 @@
  * worker thread of the current run.
  */
 
+#ifdef HAVE_CONFIG_H
+#include <config.h>
+#endif
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1        /* PTHREAD_MUTEX_RECURSIVE for eng.lock */
+#endif
+
 #include "orchestrate.h"
 
 #include <errno.h>
@@ -3255,7 +3262,19 @@ orc_engine_init (const struct orc_config *cfg)
   eng.autolearn = false;
   eng.autolearn_threshold = 0.8;
   eng.autolearn_count = 0;
-  pthread_mutex_init (&eng.lock, NULL);
+  /* Recursive: synchronous command handlers (conversation, shard) hold
+   * eng.lock around their whole multi-round loop while their helpers
+   * (persist_scored_instances, autolearn_feedback, update_aggregator_state)
+   * take it again — a plain mutex deadlocked there.  Lock order stays
+   * eng.lock -> storage, never the reverse. */
+  {
+    pthread_mutexattr_t attr;
+
+    pthread_mutexattr_init (&attr);
+    pthread_mutexattr_settype (&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init (&eng.lock, &attr);
+    pthread_mutexattr_destroy (&attr);
+  }
 
   /* Phase 4.2: resume after a crash — re-enqueue the runs /db says
    * were submitted but never completed, then start the head. */
@@ -3369,14 +3388,21 @@ orc_engine_process_line (const char *line, size_t len)
       return 0;
 
     case ORC_CMD_SHARD:
-      /* Sharded forward over the fleet; synchronous like replay. */
+      /* Sharded forward over the fleet; synchronous like replay.
+       * Under eng.lock: the queue worker thread runs concurrently. */
+      pthread_mutex_lock (&eng.lock);
       do_shard (&req);
+      pthread_mutex_unlock (&eng.lock);
       return 0;
 
     case ORC_CMD_CONVERSATION:
       /* Runs synchronously like replay; the per-round runs are
-       * persisted as they happen. */
+       * persisted as they happen.  Under eng.lock: without it the
+       * multi-round loop raced the queue worker on eng.io and crashed
+       * the translator intermittently on the VM (ESTALE afterwards). */
+      pthread_mutex_lock (&eng.lock);
       do_conversation (&req);
+      pthread_mutex_unlock (&eng.lock);
       return 0;
 
     case ORC_CMD_QUEUE:

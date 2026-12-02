@@ -20,6 +20,14 @@ par un bump de `version`.
 
 ### Ajouté (post-0.1.2)
 
+- **Fix race critique (VM)** : `conversation` et `shard` s'exécutent
+  désormais sous `eng.lock` (comme les autres commandes) ; `eng.lock`
+  devient un mutex **récursif** (`PTHREAD_MUTEX_RECURSIVE`) car les
+  helpers internes (persist_scored_instances, autolearn_feedback,
+  update_aggregator_state) le reprennent.  Sans ce verrou, la boucle
+  multi-tours de `conversation` racait le worker de la file et tuait
+  le translator par intermittence sur la VM (ESTALE « Resource lost »).
+
 - **Phase 4.5 — world-agent v3 : budget de calcul** : `{"command":
   "agent", ..., "budget": N}` (octets, défaut 1 MiB, plafond 64 MiB,
   hors plage → `{"invalid": "budget"}`).  Le budget couvre tous les
