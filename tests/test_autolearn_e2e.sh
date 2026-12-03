@@ -45,20 +45,20 @@ printf '%s' "$R" | grep -q '"enabled": true' || fail "autolearn must enable: $R"
 
 # --- one run -> archived as autolearn://run-N ------------------------------
 BEFORE=$(db_count training_data 'autolearn://')
-R=$("$G" /orchestrate '{"instances": 2, "topologies": ["4,4,2"], "input": [0.5,0.6,0.7,0.8], "aggregate": "mean"}')
+R=$("$G" /orchestrate '{"instances": 2, "topologies": ["4,4,2"], "input": [0.11,0.22,0.33,0.44], "aggregate": "mean"}')
 sleep 2
 AFTER=$(db_count training_data 'autolearn://')
 [ "$AFTER" -gt "$BEFORE" ] || fail "a confident run must be archived as autolearn://run-N ($BEFORE -> $AFTER)"
 
 # --- same task again -> dedup (SHA-256), no new row -------------------------
-R=$("$G" /orchestrate '{"instances": 2, "topologies": ["4,4,2"], "input": [0.5,0.6,0.7,0.8], "aggregate": "mean"}')
+R=$("$G" /orchestrate '{"instances": 2, "topologies": ["4,4,2"], "input": [0.11,0.22,0.33,0.44], "aggregate": "mean"}')
 sleep 2
 AFTER2=$(db_count training_data 'autolearn://')
 [ "$AFTER2" = "$AFTER" ] || fail "dedup SHA-256: re-running the same task must not add a row ($AFTER -> $AFTER2)"
 
 # --- a conversation is archived as conversation://run-N --------------------
 CB=$(db_count training_data 'conversation://')
-R=$("$G" /orchestrate '{"command": "conversation", "rounds": 1, "run": {"instances": 2, "topologies": ["4,4,2"], "input": [0.5,0.6,0.7,0.8], "aggregate": "mean"}}')
+R=$("$G" /orchestrate '{"command": "conversation", "rounds": 1, "run": {"instances": 2, "topologies": ["4,4,2"], "input": [0.55,0.66,0.77,0.88], "aggregate": "mean"}}')
 sleep 2
 CA=$(db_count training_data 'conversation://')
 [ "$CA" -gt "$CB" ] || fail "conversation must be archived as conversation://run-N ($CB -> $CA)"
