@@ -89,10 +89,11 @@ say "status after idle: $(printf '%s' "$ST" | head -c 160)"
 printf '%s' "$ST" | grep -q '"online": 4' \
     || fail "after the idle timeout the fleet must be back to 4: $ST"
 is_mounted /llm32 && fail "/llm32 must be detached again after the idle scale-down"
-# detach is asynchronous (settrans -fg): wait until the highest nodes
-# are REALLY plain files so the next test sees a stable fleet
-i=0; while [ $i -lt 10 ]; do
-    settrans /llm32 >/dev/null 2>&1 && break
+# detach is asynchronous and goes from the HIGHEST id down: wait
+# until /llm5 (the last one above the floor of 4) is a REALLY plain
+# file, so the next test sees a stable fleet
+i=0; while [ $i -lt 15 ]; do
+    settrans /llm5 >/dev/null 2>&1 && break
     sleep 1; i=$((i+1))
 done
 
