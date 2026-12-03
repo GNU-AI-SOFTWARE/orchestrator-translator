@@ -27,6 +27,18 @@ db_count() {  # db_count <needle> — occurrences of needle in a /db select
     grep -o "$2" /db 2>/dev/null | wc -l
 }
 
+# --- pin the fleet to the /llm nodes REALLY mounted ------------------------
+# with nodes=4 the instance ids are node*per_node + i/nodes + 1; an id
+# beyond the mounted count fails the run and nothing gets archived
+# (this is what made the test flaky after a scale-down).
+MNT=0
+for i in $(seq 1 32); do
+    settrans "/llm$i" >/dev/null 2>&1 || MNT=$i
+done
+[ "$MNT" -ge 2 ] || { say "test_autolearn_e2e: SKIP: need /llm nodes, have $MNT"; exit 77; }
+$G /orchestrate '{"command": "autoscale", "enabled": false}' >/dev/null 2>&1
+$G /orchestrate "{"command": "scale", "target": $MNT}" >/dev/null 2>&1
+
 # --- enable autolearn with a low threshold -------------------------------
 R=$("$G" /orchestrate '{"command": "autolearn", "enabled": true, "threshold": 0.0}')
 printf '%s' "$R" | grep -q '"enabled": true' || fail "autolearn must enable: $R"

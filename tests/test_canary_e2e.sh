@@ -81,20 +81,17 @@ printf '%s' "$M" | grep -qE 'gnuai_canary_rolled_back_total [1-9]' \
     || fail "metrics must count rollbacks: $M"
 
 # leave the fleet clean for the next tests: a sigmoid "load" on a
-# /llm node breaks its llm sub-model, so remount the touched nodes
+# /llm node breaks its llm sub-model, so remount everything exactly
+# like at boot (mount_node skips nodes that are still mounted).  The
+# stale path /root/scripts-guest-boot.sh and a bare remount of
+# /orchestrate (default storage/instances!) used to leave the VM in a
+# broken state for the following tests (autolearn saw archived=0).
 for i in $(seq 1 "$MNT"); do
     settrans -fg "/llm$i" 2>/dev/null
 done
-sleep 1
-sh /root/scripts-guest-boot.sh >/dev/null 2>&1
-sleep 3
-# restore the boot-time /orchestrate (the canary pinned autoscale off
-# and scaled the fleet on THIS process)
 settrans -fg /orchestrate 2>/dev/null
 sleep 1
-rm -f /orchestrate
-touch /orchestrate
-setsid nohup settrans -a /orchestrate /root/src/orchestrator-translator/src/orchestrator-translator --no-mount --nodes 4 --fleet 32 --min-instances 4 --idle-timeout 60 >/tmp/orc.log 2>&1 &
+sh /root/scripts/guest-boot-translators.sh >/tmp/boot-after-canary.log 2>&1
 sleep 3
 
 [ "$FAIL" = 0 ] && say "test_canary_e2e: OK (promote on identical model, auto rollback on regression, decisions journaled in /db)"
