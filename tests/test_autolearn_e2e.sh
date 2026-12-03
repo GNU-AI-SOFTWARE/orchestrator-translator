@@ -70,9 +70,14 @@ printf '%s' "$R" | grep -q '"enabled": true' || fail "autolearn must enable: $R"
 # unique input per test invocation: /db persists across runs, and the
 # SHA-256 dedup (input+output only) must not collide with a previous
 # execution of this very test
-U="$(date +%s)$$"          # dash has no $RANDOM; unique per invocation
+# unique input per invocation: the engine formats inputs with %.6g, so
+# the value must differ at 6 significant digits or the SHA-256 dedup
+# collides with a previous execution of this test (archived stays flat)
+U=$(od -An -N4 -tu4 /dev/urandom 2>/dev/null | tr -d ' ')
+[ -n "$U" ] || U=$(( $(date +%s) * 1000 + $$ % 1000 ))
+U=$((U % 1000000))
 RUN_IN="[0.$U, 0.$U, 0.$U, 0.$U]"
-CONV_IN="[0.$((U + 1)), 0.$((U + 1)), 0.$((U + 1)), 0.$((U + 1))]"
+CONV_IN="[0.$(( (U + 500000) % 1000000 )), 0.$(( (U + 500000) % 1000000 )), 0.$(( (U + 500000) % 1000000 )), 0.$(( (U + 500000) % 1000000 ))]"
 BEFORE=$(db_count training_data 'autolearn://')
 R=$("$G" /orchestrate "{\"instances\": 2, \"topologies\": [\"4,4,2\"], \"input\": $RUN_IN, \"aggregate\": \"mean\"}")
 wait_done
