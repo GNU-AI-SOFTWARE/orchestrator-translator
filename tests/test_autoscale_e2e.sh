@@ -97,5 +97,18 @@ i=0; while [ $i -lt 15 ]; do
     sleep 1; i=$((i+1))
 done
 
+# restore the boot configuration: this test remounted /orchestrate
+# WITH mount enabled (the autoscaler owns the /llm mounts here); a
+# later recovery run on that process would remount /llm5..32 and the
+# next test's fleet scan would see a stale 32 (canary probed a dead
+# /llm32 -> previous-failed)
+settrans -fg /orchestrate 2>/dev/null
+for i in $(seq 1 10); do
+    settrans /orchestrate >/dev/null 2>&1 && break
+    sleep 1
+done
+sh /root/scripts/guest-boot-translators.sh >>/tmp/boot-after-autoscale.log 2>&1
+sleep 3
+
 [ "$FAIL" = 0 ] && say "test_autoscale_e2e: OK (32->4, 4->32 in $((E - S))s < 30s, run scales to 16, idle back to 4)"
 exit "$FAIL"
