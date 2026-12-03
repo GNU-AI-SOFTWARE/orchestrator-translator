@@ -110,7 +110,10 @@ static struct
     size_t slot_len;
   } eng;
 
-static char eng_scratch[ORC_SCRATCH];
+/* Thread-local: on Hurd, libports can run several trivfs/netfs
+ * callbacks (one per client request) on concurrent threads, so the
+ * parse arena must not be shared between them. */
+static _Thread_local char eng_scratch[ORC_SCRATCH];
 
 /* io field accessors — every touch of eng.io goes through io_lock so
  * the run worker (which holds io_lock across orc_scheduler_run) never
@@ -3363,9 +3366,9 @@ orc_engine_process_line (const char *line, size_t len)
 {
   /* struct orc_request carries the 64 KiB raw descriptor: never on
    * the stack — the netfs demuxer thread runs on a small stack and a
-   * 72 KiB memset there segfaults.  The command path is single
-   * threaded (one demuxer, one REPL loop), so a static is safe. */
-  static struct orc_request req;
+   * 72 KiB memset there segfaults.  Thread-local for the same reason
+   * as eng_scratch: libports may run concurrent callbacks. */
+  static _Thread_local struct orc_request req;
   int rc;
 
   while (len > 0 && line[len - 1] == '\r')
