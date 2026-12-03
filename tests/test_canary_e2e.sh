@@ -24,6 +24,17 @@ FAIL=0
 say() { printf '%s\n' "$*"; }
 fail() { say "test_canary_e2e: FAIL: $*"; FAIL=1; }
 
+# the previous test may have remounted /orchestrate asynchronously:
+# wait until a translator is REALLY attached (query fails = mounted)
+i=0; while [ $i -lt 10 ]; do
+    settrans /orchestrate >/dev/null 2>&1 || break
+    sleep 1; i=$((i+1))
+done
+if [ $i -ge 10 ]; then
+    say "SKIP: /orchestrate not mounted after previous test cleanup"
+    exit 77
+fi
+
 NLLM=$(ls -d /llm[0-9]* 2>/dev/null | grep -c .)
 [ "$NLLM" -ge 4 ] || { say "test_canary_e2e: SKIP: need /llm nodes, have $NLLM"; exit 77; }
 
