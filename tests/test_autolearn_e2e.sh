@@ -32,6 +32,18 @@ if [ $i -ge 10 ]; then
     exit 77
 fi
 
+
+wait_done() {  # poll /orchestrate status until the live run is done
+    i=0
+    while [ $i -lt 20 ]; do
+        R=$("$G" /orchestrate '{"command": "status"}')
+        printf '%s' "$R" | grep -q '"state": "done"' && return 0
+        printf '%s' "$R" | grep -q '"state": "failed"' && return 0
+        sleep 1; i=$((i+1))
+    done
+    return 1
+}
+
 db_count() {  # db_count <needle> — occurrences of needle in a /db select
     printf '%s\n' "{\"select\": \"$1\", \"limit\": 4096}" >> /db 2>/dev/null
     sleep 0.7
@@ -63,20 +75,22 @@ RUN_IN="[0.$U, 0.$U, 0.$U, 0.$U]"
 CONV_IN="[0.$((U + 1)), 0.$((U + 1)), 0.$((U + 1)), 0.$((U + 1))]"
 BEFORE=$(db_count training_data 'autolearn://')
 R=$("$G" /orchestrate "{\"instances\": 2, \"topologies\": [\"4,4,2\"], \"input\": $RUN_IN, \"aggregate\": \"mean\"}")
-sleep 2
+wait_done
+sleep 1
 AFTER=$(db_count training_data 'autolearn://')
 [ "$AFTER" -gt "$BEFORE" ] || fail "a confident run must be archived as autolearn://run-N ($BEFORE -> $AFTER)"
 
 # --- same task again -> dedup (SHA-256), no new row -------------------------
 R=$("$G" /orchestrate "{\"instances\": 2, \"topologies\": [\"4,4,2\"], \"input\": $RUN_IN, \"aggregate\": \"mean\"}")
-sleep 2
+wait_done
+sleep 1
 AFTER2=$(db_count training_data 'autolearn://')
 [ "$AFTER2" = "$AFTER" ] || fail "dedup SHA-256: re-running the same task must not add a row ($AFTER -> $AFTER2)"
 
 # --- a conversation is archived as conversation://run-N --------------------
 CB=$(db_count training_data 'conversation://')
 R=$("$G" /orchestrate "{\"command\": \"conversation\", \"rounds\": 1, \"run\": {\"instances\": 2, \"topologies\": [\"4,4,2\"], \"input\": $CONV_IN, \"aggregate\": \"mean\"}}")
-sleep 2
+sleep 3
 CA=$(db_count training_data 'conversation://')
 [ "$CA" -gt "$CB" ] || fail "conversation must be archived as conversation://run-N ($CB -> $CA)"
 
