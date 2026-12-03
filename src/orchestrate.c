@@ -2563,7 +2563,10 @@ canary_probe_model (int id, const char *model,
   snprintf (load_line, sizeof load_line, "load %s", model);
   if (io_inst_begin (id, &inst) < 0)
     return -1;
-  if (orc_inst_write (&inst, load_line) < 0
+  /* reset first: the instance may still hold the previous probe's
+   * model, and load rejects a topology mismatch (previous-failed) */
+  if (orc_inst_write (&inst, "reset") < 0
+      || orc_inst_write (&inst, load_line) < 0
       || orc_inst_write (&inst, input_line) < 0)
     {
       orc_inst_end (&inst);
