@@ -20,6 +20,11 @@ par un bump de `version`.
 
 ### Ajouté (post-0.1.2)
 
+- **Phase 7.1 — collecte continue (e2e)** : `test_autolearn_e2e.sh`
+  vérifie sur la VM Hurd que `autolearn://run-N` est archivé dans
+  `training_data` (vrai /db PostgreSQL), que la dédup SHA-256 tient au
+  second run identique, et que `conversation://run-N` est archivé.
+
 - **Phase 6.2 — heartbeat** : nouvelle gauge
   `gnuai_heartbeat_timestamp` (temps unix de la dernière activité du
   moteur) dans `{"command": "metrics"}`.  Alerte Prometheus associée :
