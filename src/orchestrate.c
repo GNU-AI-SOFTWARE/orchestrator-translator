@@ -2362,7 +2362,12 @@ do_conversation (const struct orc_request *req)
 {
   static struct orc_sched_result sched;   /* 135 KiB: off the stack */
   static char transcript[64 * 1024];
-  struct orc_descriptor desc = req->desc;
+  /* 64 KiB raw descriptor: NEVER on the stack — the netfs demuxer
+   * thread runs on a small stack and this copy segfaulted there on
+   * Hurd (conversation killed the translator).  Static is safe: the
+   * whole handler runs under eng.lock. */
+  static struct orc_descriptor desc;
+  desc = req->desc;
   struct orc_aggregate agg;
   struct orc_run_row run_row;
   long long rounds = req->rounds > 0 ? req->rounds : 1;
