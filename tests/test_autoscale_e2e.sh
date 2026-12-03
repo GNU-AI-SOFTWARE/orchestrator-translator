@@ -27,7 +27,7 @@ fail() { say "test_autoscale_e2e: FAIL: $*"; FAIL=1; }
 NLLM=$(ls -d /llm[0-9]* 2>/dev/null | grep -c .)
 [ "$NLLM" -ge 32 ] || { say "test_autoscale_e2e: SKIP: need 32 /llm nodes, have $NLLM"; exit 77; }
 
-ORC=/root/src/orchestrator-translator/src/orchestrate
+ORC=/root/src/orchestrator-translator/src/orchestrator-translator
 NEURON=/root/src/neuron-translator/src/sigmoid-neuron-translator
 
 # remount /orchestrate WITH mount enabled (the autoscaler owns the

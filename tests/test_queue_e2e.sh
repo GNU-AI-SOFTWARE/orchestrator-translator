@@ -39,7 +39,7 @@ remount_orc() {
     rm -f /orchestrate
     touch /orchestrate
     setsid nohup settrans -a /orchestrate \
-        /root/src/orchestrator-translator/src/orchestrate \
+        /root/src/orchestrator-translator/src/orchestrator-translator \
         --no-mount --nodes 4 --fleet 32 >/tmp/orc-queue.log 2>&1 &
     sleep 3
 }

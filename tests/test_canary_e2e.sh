@@ -94,7 +94,7 @@ settrans -fg /orchestrate 2>/dev/null
 sleep 1
 rm -f /orchestrate
 touch /orchestrate
-setsid nohup settrans -a /orchestrate /root/src/orchestrator-translator/src/orchestrate --no-mount --nodes 4 --fleet 32 --min-instances 4 --idle-timeout 60 >/tmp/orc.log 2>&1 &
+setsid nohup settrans -a /orchestrate /root/src/orchestrator-translator/src/orchestrator-translator --no-mount --nodes 4 --fleet 32 --min-instances 4 --idle-timeout 60 >/tmp/orc.log 2>&1 &
 sleep 3
 
 [ "$FAIL" = 0 ] && say "test_canary_e2e: OK (promote on identical model, auto rollback on regression, decisions journaled in /db)"
