@@ -40,7 +40,10 @@ remount_orc() {
     touch /orchestrate
     setsid nohup settrans -a /orchestrate \
         /root/src/orchestrator-translator/src/orchestrator-translator \
-        --no-mount --nodes 4 --fleet 32 >/tmp/orc-queue.log 2>&1 &
+        --storage db:/db --instances node:/llm \
+        --neuron /root/src/neuron-translator/src/sigmoid-neuron-translator \
+        --no-mount --nodes 4 --fleet 32 --min-instances 4 --idle-timeout 60 \
+        >/tmp/orc-queue.log 2>&1 &
     sleep 3
 }
 
