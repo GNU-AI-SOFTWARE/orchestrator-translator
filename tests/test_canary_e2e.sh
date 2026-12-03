@@ -52,8 +52,11 @@ say "fleet pinned to $MNT online instances"
 
 # --- build two distinct models with the real neuron translator --------
 # one command per write on a translator node
+rm -f /tmp/gnuai-prev.nn /tmp/gnuai-cand.nn
 for line in 'reset' '4,4,2' 'save /tmp/gnuai-prev.nn' 'reset' '4,8,2' 'save /tmp/gnuai-cand.nn'; do
-    printf '%s\n' "$line" > /llm1 2>/dev/null || { say "SKIP: /llm1 not served"; exit 77; }
+    # O_APPEND (>>): translator nodes reject O_TRUNC with EROFS, and a
+    # failed write used to leave a STALE model file behind
+    printf '%s\n' "$line" >> /llm1 2>/dev/null || { say "SKIP: /llm1 not served"; exit 77; }
     sleep 0.3
 done
 sleep 1
