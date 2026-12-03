@@ -1830,6 +1830,12 @@ do_metrics (void)
   M ("# HELP gnuai_instances_online Instances of the last run\n"
      "# TYPE gnuai_instances_online gauge\n");
   M ("gnuai_instances_online %d\n", eng.n_instances);
+  /* Phase 6.2: heartbeat gauge — unix time of the last engine activity.
+   * Prometheus alert: time() - gnuai_heartbeat_timestamp > 10 means the
+   * node is considered dead (the guest watchdog polls every 2 s). */
+  M ("# HELP gnuai_heartbeat_timestamp Unix time of the last engine activity (phase 6.2)\n"
+     "# TYPE gnuai_heartbeat_timestamp gauge\n");
+  M ("gnuai_heartbeat_timestamp %lld\n", (long long) time (NULL));
 #undef M
   eng.slot_len = off;
 }

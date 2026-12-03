@@ -20,6 +20,11 @@ par un bump de `version`.
 
 ### Ajouté (post-0.1.2)
 
+- **Phase 6.2 — heartbeat** : nouvelle gauge
+  `gnuai_heartbeat_timestamp` (temps unix de la dernière activité du
+  moteur) dans `{"command": "metrics"}`.  Alerte Prometheus associée :
+  `time() - gnuai_heartbeat_timestamp > 10` = nœud mort.
+
 - **Fix race critique (VM)** : `conversation` et `shard` s'exécutent
   désormais sous `eng.lock` (comme les autres commandes) ; `eng.lock`
   devient un mutex **récursif** (`PTHREAD_MUTEX_RECURSIVE`) car les
