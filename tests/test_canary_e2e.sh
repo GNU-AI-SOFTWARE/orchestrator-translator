@@ -35,6 +35,17 @@ if [ $i -ge 10 ]; then
     exit 77
 fi
 
+# wait until the engine is idle: a recovery run left by the previous
+# test may still be writing to the /llm nodes, and a concurrent probe
+# on the canary instance fails (previous-failed)
+i=0; while [ $i -lt 30 ]; do
+    ST=$("$G" /orchestrate '{"command": "status"}' 2>/dev/null)
+    case "$ST" in
+        *'"queue_len": 0'*'"state": "idle"'*|*'"queue_len": 0'*'"state": "done"'*|*'"queue_len": 0'*'"state": "failed"'*) break ;;
+    esac
+    sleep 1; i=$((i+1))
+done
+
 NLLM=$(ls -d /llm[0-9]* 2>/dev/null | grep -c .)
 [ "$NLLM" -ge 4 ] || { say "test_canary_e2e: SKIP: need /llm nodes, have $NLLM"; exit 77; }
 
