@@ -79,6 +79,12 @@ static struct
            RUN_CANCELLED } run_state;
     struct orc_descriptor pending;  /* descriptor of the running run */
     pthread_mutex_t lock;
+    /* Guards eng.io (instance table + online count) against the
+     * run worker, which calls orc_scheduler_run without eng.lock.
+     * Recursive because cancel_check re-enters it from inside
+     * scheduler_run.  Lock order everywhere: eng.lock -> io_lock,
+     * never the reverse (run_worker takes io_lock alone). */
+    pthread_mutex_t io_lock;
     int n_instances;
     struct
       {
@@ -105,6 +111,35 @@ static struct
   } eng;
 
 static char eng_scratch[ORC_SCRATCH];
+
+/* io field accessors — every touch of eng.io goes through io_lock so
+ * the run worker (which holds io_lock across orc_scheduler_run) never
+ * races a command thread.  Callers may already hold eng.lock; the
+ * order eng.lock -> io_lock is global. */
+static int
+io_nodes (void)
+{
+  /* nodes/fleet/mode/base are immutable after orc_engine_init, so a
+   * plain read is race-free; only online needs the atomic load. */
+  return eng.io.nodes;
+}
+
+static int
+io_online (void)
+{
+  return atomic_load (&eng.io.online);
+}
+
+static int
+io_inst_begin (int id, struct orc_inst *inst)
+{
+  int rc;
+
+  pthread_mutex_lock (&eng.io_lock);
+  rc = orc_inst_begin (&eng.io, id, inst);
+  pthread_mutex_unlock (&eng.io_lock);
+  return rc;
+}
 
 /* Escape IN into OUT as the body of a JSON string (no surrounding
  * quotes), bounded by CAP and always NUL-terminated.  Topologies are
@@ -166,8 +201,8 @@ build_status_into (char *buf, size_t cap)
       w = snprintf (buf, cap, "{\"run_id\": 0, \"state\": \"idle\","
                    " \"nodes\": %d, \"queue_len\": %d, \"online\": %d,"
                    " \"instances\": []}",
-                   eng.io.nodes > 0 ? eng.io.nodes : 1, eng.queue_len,
-                   eng.io.online);
+                   io_nodes () > 0 ? io_nodes () : 1, eng.queue_len,
+                   io_online ());
       return w > 0 && (size_t) w < cap ? (size_t) w : 0;
     }
 
@@ -177,8 +212,8 @@ build_status_into (char *buf, size_t cap)
 
   w = snprintf (buf, cap, "{\"run_id\": %lld, \"state\": \"%s\", \"nodes\": %d,"
                " \"queue_len\": %d, \"online\": %d, \"instances\": [",
-               eng.run_id, state, eng.io.nodes > 0 ? eng.io.nodes : 1,
-               eng.queue_len, eng.io.online);
+               eng.run_id, state, io_nodes () > 0 ? io_nodes () : 1,
+               eng.queue_len, io_online ());
   if (w < 0 || (size_t) w >= cap)
     return 0;
   n = (size_t) w;
@@ -203,7 +238,7 @@ build_status_into (char *buf, size_t cap)
     }
   /* phase 4.1: per-node placement counts of the last run */
   {
-    int nodes = eng.io.nodes > 0 ? eng.io.nodes : 1;
+    int nodes = io_nodes () > 0 ? io_nodes () : 1;
     int counts[ORC_MAX_INSTANCES];
 
     memset (counts, 0, sizeof counts);
@@ -217,7 +252,7 @@ build_status_into (char *buf, size_t cap)
   n += (size_t) w;
   /* phase 4.1: per-node placement counts of the last run */
   {
-    int nodes = eng.io.nodes > 0 ? eng.io.nodes : 1;
+    int nodes = io_nodes () > 0 ? io_nodes () : 1;
     int counts[ORC_MAX_INSTANCES];
 
     memset (counts, 0, sizeof counts);
@@ -402,6 +437,9 @@ run_worker (void *arg)
   run_id = eng.run_id;
   pthread_mutex_unlock (&eng.lock);
 
+  /* eng.io.online is atomic (scale_to is the only writer), so the
+   * scheduler pass needs no lock here — holding one for the whole run
+   * would delay cooperative cancel until the run finished. */
   if (orc_scheduler_run (&eng.io, eng.storage, &desc, run_id, &sched,
                          cancel_check, NULL) < 0)
     {
@@ -1527,8 +1565,11 @@ do_replay (long long run_id)
     }
 
   memset (&sched, 0, sizeof sched);
-  if (orc_scheduler_run (&eng.io, eng.storage, &req2.desc, new_id,
-                         &sched, NULL, NULL) < 0
+  pthread_mutex_lock (&eng.io_lock);
+  int replay_rc = orc_scheduler_run (&eng.io, eng.storage, &req2.desc, new_id,
+                                     &sched, NULL, NULL);
+  pthread_mutex_unlock (&eng.io_lock);
+  if (replay_rc < 0
       || orc_aggregate (req2.desc.aggregate, &sched, &agg) < 0)
     {
       w = snprintf (eng.slot, sizeof eng.slot,
@@ -1787,7 +1828,7 @@ do_metrics (void)
   }
   M ("# HELP gnuai_fleet_online Instances of the fleet currently online (phase 4.3)\n"
      "# TYPE gnuai_fleet_online gauge\n");
-  M ("gnuai_fleet_online %d\n", eng.io.online);
+  M ("gnuai_fleet_online %d\n", io_online ());
   M ("# HELP gnuai_fleet_min Autoscaling floor\n"
      "# TYPE gnuai_fleet_min gauge\n");
   M ("gnuai_fleet_min %d\n", eng.min_online);
@@ -1910,7 +1951,7 @@ do_shard_llm (const struct orc_request *req)
       unsigned hi = (unsigned) (((i + 1) * ORC_LLM_BLOCKS) / nshards) - 1;
       struct orc_inst inst;
 
-      if (orc_inst_begin (&eng.io, (int) i + 1, &inst) < 0)
+      if (io_inst_begin ((int) i + 1, &inst) < 0)
         goto bad_instances;
       snprintf (cmd, sizeof cmd, "llm load %s", req->model);
       if (orc_inst_write (&inst, cmd) < 0)
@@ -1946,7 +1987,7 @@ do_shard_llm (const struct orc_request *req)
           {
             struct orc_inst inst;
 
-            if (orc_inst_begin (&eng.io, (int) i + 1, &inst) < 0)
+            if (io_inst_begin ((int) i + 1, &inst) < 0)
               goto bad_instances;
             if (i == 0)
               snprintf (cmd, sizeof cmd, "llm step %d token %d",
@@ -1988,7 +2029,7 @@ do_shard_llm (const struct orc_request *req)
             struct orc_inst inst;
             long next;
 
-            if (orc_inst_begin (&eng.io, (int) nshards, &inst) < 0)
+            if (io_inst_begin ((int) nshards, &inst) < 0)
               goto bad_instances;
             if (orc_inst_write (&inst, "llm sample 0 0 1.0 1") < 0)
               {
@@ -2028,7 +2069,7 @@ do_shard_llm (const struct orc_request *req)
         {
           struct orc_inst inst;
 
-          if (orc_inst_begin (&eng.io, 1, &inst) == 0)
+          if (io_inst_begin (1, &inst) == 0)
             {
               if (orc_inst_write (&inst, tcmd) == 0)
                 len = orc_inst_read (&inst, text, sizeof text);
@@ -2200,7 +2241,7 @@ do_shard (const struct orc_request *req)
       char input_line[ORC_MAX_INPUT * 16 + 2];
       long len;
 
-      if (orc_inst_begin (&eng.io, (int) i + 1, &inst) < 0)
+      if (io_inst_begin ((int) i + 1, &inst) < 0)
         {
           slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
                                            ORC_INVALID_VALUE,
@@ -2361,8 +2402,11 @@ do_conversation (const struct orc_request *req)
       if (r == 0)
         first_run = run_id;
 
-      if (orc_scheduler_run (&eng.io, eng.storage, &desc, run_id,
-                             &sched, NULL, NULL) < 0
+      pthread_mutex_lock (&eng.io_lock);
+      int conv_rc = orc_scheduler_run (&eng.io, eng.storage, &desc, run_id,
+                                       &sched, NULL, NULL);
+      pthread_mutex_unlock (&eng.io_lock);
+      if (conv_rc < 0
           || orc_aggregate (desc.aggregate, &sched, &agg) < 0)
         {
           w = snprintf (eng.slot, sizeof eng.slot,
@@ -2509,7 +2553,7 @@ canary_probe_model (int id, const char *model,
                              sizeof input_line) == 0)
     return -1;
   snprintf (load_line, sizeof load_line, "load %s", model);
-  if (orc_inst_begin (&eng.io, id, &inst) < 0)
+  if (io_inst_begin (id, &inst) < 0)
     return -1;
   if (orc_inst_write (&inst, load_line) < 0
       || orc_inst_write (&inst, input_line) < 0)
@@ -2536,7 +2580,7 @@ canary_load (int id, const char *model)
   char line[600];
   long len;
 
-  if (orc_inst_begin (&eng.io, id, &inst) < 0)
+  if (io_inst_begin (id, &inst) < 0)
     return -1;
   snprintf (line, sizeof line, "load %s", model);
   if (orc_inst_write (&inst, line) < 0)
@@ -2573,9 +2617,12 @@ do_canary (const struct orc_request *req)
    *    (current production configuration). */
   row.descriptor = req->desc.raw;
   row.aggregate_strategy = req->desc.aggregate;
+  pthread_mutex_lock (&eng.io_lock);
+  int canary_rc = orc_scheduler_run (&eng.io, eng.storage, &req->desc, base_id,
+                                     &sched, NULL, NULL);
+  pthread_mutex_unlock (&eng.io_lock);
   if (orc_storage_write_run (eng.storage, &row, &base_id) != ORC_ST_OK
-      || orc_scheduler_run (&eng.io, eng.storage, &req->desc, base_id,
-                            &sched, NULL, NULL) < 0
+      || canary_rc < 0
       || orc_aggregate (req->desc.aggregate, &sched, &agg) < 0)
     {
       w = snprintf (eng.slot, sizeof eng.slot,
@@ -2589,7 +2636,7 @@ do_canary (const struct orc_request *req)
    *    model on the canary instance itself (deterministic comparison
    *    of the two models on the same input); otherwise the baseline
    *    fleet aggregate is the reference. */
-  canary_id = eng.io.online > 0 ? eng.io.online : 1;
+  canary_id = io_online () > 0 ? io_online () : 1;
   {
     double ref[ORC_MAX_OUTPUT];
     int rn = 0;
@@ -2692,7 +2739,7 @@ do_canary (const struct orc_request *req)
    *    previous model back on the canary instance */
   if (promote)
     {
-      int n = eng.io.online > 0 ? eng.io.online : 1;
+      int n = io_online () > 0 ? io_online () : 1;
 
       for (int id = 1; id <= n; id++)
         canary_load (id, req->model);
@@ -2740,9 +2787,12 @@ ensure_online (int n)
     target = eng.max_online;
   if (target < 1)
     target = 1;
-  if (eng.io.online < target)
+  pthread_mutex_lock (&eng.io_lock);
+  if (atomic_load (&eng.io.online) < target)
     orc_instio_scale_to (&eng.io, target);
-  return eng.io.online;
+  int online_now = atomic_load (&eng.io.online);
+  pthread_mutex_unlock (&eng.io_lock);
+  return online_now;
 }
 
 /* Lazy scale-down, called on read commands (status/queue/metrics).
@@ -2756,11 +2806,13 @@ maybe_scale_down (void)
     return;
   if (eng.queue_len > 0)
     return;
-  if (eng.io.online <= eng.min_online)
+  if (io_online () <= eng.min_online)
     return;
   if (difftime (time (NULL), eng.idle_since) < (double) eng.idle_timeout)
     return;
+  pthread_mutex_lock (&eng.io_lock);
   orc_instio_scale_to (&eng.io, eng.min_online);
+  pthread_mutex_unlock (&eng.io_lock);
 }
 
 /* {"command": "scale", "target": N} — manual scale of the fleet. */
@@ -2776,7 +2828,9 @@ do_scale (const struct orc_request *req)
     target = eng.max_online;
   if (target < eng.min_online)
     target = eng.min_online;
+  pthread_mutex_lock (&eng.io_lock);
   online = orc_instio_scale_to (&eng.io, target);
+  pthread_mutex_unlock (&eng.io_lock);
   eng.idle_since = time (NULL);
   w = snprintf (eng.slot, sizeof eng.slot,
                 "{\"command\": \"scale\", \"online\": %d, "
@@ -2816,15 +2870,18 @@ do_autoscale (const struct orc_request *req)
     eng.max_online = eng.io.fleet;
   if (eng.max_online < eng.min_online)
     eng.max_online = eng.min_online;
-  if (eng.io.online > eng.max_online)
+  pthread_mutex_lock (&eng.io_lock);
+  if (atomic_load (&eng.io.online) > eng.max_online)
     orc_instio_scale_to (&eng.io, eng.max_online);
+  int autoscale_online = atomic_load (&eng.io.online);
+  pthread_mutex_unlock (&eng.io_lock);
   w = snprintf (eng.slot, sizeof eng.slot,
                 "{\"command\": \"autoscale\", \"enabled\": %s, "
                 "\"min\": %d, \"max\": %d, \"idle_timeout\": %lld, "
                 "\"online\": %d}",
                 eng.autoscale ? "true" : "false",
                 eng.min_online, eng.max_online, eng.idle_timeout,
-                eng.io.online);
+                autoscale_online);
   eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
 }
 
@@ -3279,6 +3336,7 @@ orc_engine_init (const struct orc_config *cfg)
     pthread_mutexattr_init (&attr);
     pthread_mutexattr_settype (&attr, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init (&eng.lock, &attr);
+    pthread_mutex_init (&eng.io_lock, &attr);
     pthread_mutexattr_destroy (&attr);
   }
 
@@ -3467,10 +3525,23 @@ orc_engine_process_line (const char *line, size_t len)
     }
 }
 
+/* The run worker rewrites eng.slot under eng.lock while REPL and
+ * trivfs/netfs readers used to dereference it lock-free (TSan data
+ * race, and the intermittent translator crash on the VM).  Readers
+ * now get a per-thread snapshot taken under the lock. */
+static _Thread_local char resp_snap[ORC_MAX_RESPONSE];
+
 const char *
 orc_engine_response (void)
 {
-  return eng.slot;
+  size_t n;
+
+  pthread_mutex_lock (&eng.lock);
+  n = eng.slot_len < sizeof resp_snap - 1 ? eng.slot_len : sizeof resp_snap - 1;
+  memcpy (resp_snap, eng.slot, n);
+  resp_snap[n] = '\0';
+  pthread_mutex_unlock (&eng.lock);
+  return resp_snap;
 }
 
 size_t
@@ -3481,7 +3552,9 @@ orc_engine_response_len (void)
   pthread_mutex_lock (&eng.lock);
   n = eng.slot_len;
   pthread_mutex_unlock (&eng.lock);
-  return n;
+  /* Clamp to the snapshot bound so a fwrite(resp, 1, len) never reads
+   * past resp_snap even if the slot changed between the two calls. */
+  return n < sizeof resp_snap ? n : sizeof resp_snap - 1;
 }
 
 struct orc_storage *

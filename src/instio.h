@@ -20,6 +20,7 @@
 #ifndef ORC_INSTIO_H
 #define ORC_INSTIO_H
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -36,8 +37,11 @@ struct orc_instio
     int fleet;                      /* phase 4.1: fleet size (instances
                                      * 1..fleet exist); default
                                      * ORC_MAX_INSTANCES */
-    int online;                     /* phase 4.3: instances currently
-                                     * online (mounted); default fleet */
+    atomic_int online;              /* phase 4.3: instances currently
+                                     * online (mounted); default fleet.
+                                     * Atomic: the only io field written
+                                     * after init (by scale_to), read
+                                     * concurrently by the run worker. */
   };
 
 struct orc_inst

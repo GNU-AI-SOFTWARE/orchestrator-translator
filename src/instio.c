@@ -349,15 +349,17 @@ orc_instio_set_fleet (struct orc_instio *io, int fleet)
   if (fleet > ORC_MAX_INSTANCES)
     fleet = ORC_MAX_INSTANCES;
   io->fleet = fleet;
-  if (io->online < 1 || io->online > fleet)
-    io->online = fleet;          /* phase 4.3: all online by default */
+  if (atomic_load (&io->online) < 1 || atomic_load (&io->online) > fleet)
+    atomic_store (&io->online, fleet);  /* phase 4.3: default = all online */
 }
 
 int
 orc_instio_per_node (const struct orc_instio *io)
 {
   /* phase 4.3: partition the ONLINE fleet, not the max one */
-  int online = io->online > 0 ? io->online : io->fleet;
+  int online = atomic_load (&io->online);
+  if (online < 1)
+    online = io->fleet;
   int per_node = online / (io->nodes > 0 ? io->nodes : 1);
 
   return per_node < 1 ? 1 : per_node;
@@ -373,13 +375,13 @@ orc_instio_scale_to (struct orc_instio *io, int target)
     target = 1;
   if (target > io->fleet)
     target = io->fleet;
-  if (io->online < 1)
-    io->online = io->fleet;
+  if (atomic_load (&io->online) < 1)
+    atomic_store (&io->online, io->fleet);
 
   /* scale up: mount the missing instances, lowest id first */
-  while (io->online < target)
+  while (atomic_load (&io->online) < target)
     {
-      int id = io->online + 1;
+      int id = atomic_load (&io->online) + 1;
       char path[512];
 
       if (io->mode == 0 && io->mount)
@@ -388,13 +390,13 @@ orc_instio_scale_to (struct orc_instio *io, int target)
           if (mount_instance (io, path) < 0)
             break;                  /* mount failed: stop here */
         }
-      io->online++;
+      atomic_store (&io->online, id);
     }
 
   /* scale down: detach the highest instances */
-  while (io->online > target)
+  while (atomic_load (&io->online) > target)
     {
-      int id = io->online;
+      int id = atomic_load (&io->online);
       char path[512];
 
       if (io->mode == 0 && io->mount)
@@ -402,8 +404,8 @@ orc_instio_scale_to (struct orc_instio *io, int target)
           snprintf (path, sizeof path, "%s%d", io->base, id);
           unmount_instance (path);
         }
-      io->online--;
+      atomic_store (&io->online, id - 1);
     }
 
-  return io->online;
+  return atomic_load (&io->online);
 }
