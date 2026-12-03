@@ -2659,7 +2659,8 @@ do_canary (const struct orc_request *req)
                                 ref, &rn) < 0)
           {
             w = snprintf (eng.slot, sizeof eng.slot,
-                          "{\"command\": \"canary\", \"error\": \"previous-failed\"}");
+                          "{\"command\": \"canary\", \"error\": \"previous-failed\", \"canary_instance\": %d}",
+                          canary_id);
             eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
                              ? (size_t) w : 0;
             return;
