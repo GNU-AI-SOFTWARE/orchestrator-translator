@@ -90,7 +90,13 @@ for i in $(seq 1 "$MNT"); do
     settrans -fg "/llm$i" 2>/dev/null
 done
 settrans -fg /orchestrate 2>/dev/null
-sleep 1
+# wait until the old translator is REALLY gone (a query still fails
+# with EBUSY while it dies, and the boot script would then wrongly
+# report "already mounted" and skip the remount)
+for i in $(seq 1 10); do
+    settrans /orchestrate >/dev/null 2>&1 && break
+    sleep 1
+done
 sh /root/scripts/guest-boot-translators.sh >/tmp/boot-after-canary.log 2>&1
 sleep 3
 
