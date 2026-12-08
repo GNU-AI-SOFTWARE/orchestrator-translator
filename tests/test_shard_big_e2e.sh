@@ -12,18 +12,16 @@
 
 set -u
 
-if [ "${GNUAI_VM_TEST:-0}" != "1" ] || [ ! -e /orchestrate ]; then
-    echo "test_shard_big_e2e: SKIP: not in the Hurd VM (GNUAI_VM_TEST=1, /orchestrate mounted)"
-    exit 77
-fi
-
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/e2e-env.sh"
+trap host_cleanup EXIT INT TERM
+
 FAIL=0
 say() { printf '%s\n' "$*"; }
 fail() { say "test_shard_big_e2e: FAIL: $*"; FAIL=1; }
 
-NLLM=$(ls -d /llm[0-9]* 2>/dev/null | grep -c .)
-[ "$NLLM" -ge 4 ] || { say "test_shard_big_e2e: SKIP: need 4 /llm nodes, have $NLLM"; exit 77; }
+NLLM=$(count_llm)
+[ "$NLLM" -ge 4 ] || { say "test_shard_big_e2e: SKIP: need 4 /llm nodes, have $NLLM"; exit 1; }
 
 MODEL=/tmp/gnuai-big-v3.nn
 
@@ -76,7 +74,7 @@ open(path, 'wb').write(out)
 print('# model %s: %d bytes, %d logical weights (%.0f x 10^12), nnz=%d'
       % (path, len(out), tw, tw / 1e12, NNZ))
 PYEOF
-[ -s "$MODEL" ] || { say "SKIP: model generation failed"; exit 77; }
+[ -s "$MODEL" ] || { say "SKIP: model generation failed"; exit 1; }
 
 # 64 values = input layer width (slice 1:1 expects exactly 64)
 INPUT=$(python3 -c 'print(",".join(str(round(0.05 + 0.013 * i, 3)) for i in range(64)))')
@@ -93,7 +91,7 @@ say "local forward: $LOCAL"
 
 # --- sharded forward over 4 neurons --------------------------------------
 G="$HERE/../scripts/gnuai.sh"
-R=$($G /orchestrate "{\"command\": \"shard\", \"model\": \"$MODEL\", \"shards\": 4, \"run\": {\"instances\": 4, \"topologies\": [\"64,1000000,64,1000000,64,10\"], \"input\": [$JINPUT], \"aggregate\": \"mean\"}}" 2>/dev/null)
+R=$(orc "{\"command\": \"shard\", \"model\": \"$MODEL\", \"shards\": 4, \"run\": {\"instances\": 4, \"topologies\": [\"64,1000000,64,1000000,64,10\"], \"input\": [$JINPUT], \"aggregate\": \"mean\"}}" 2>/dev/null)
 say "shard response: $R"
 printf '%s' "$R" | grep -q '"shards": 3' || fail "shard must report 3 chainable shards: $R"
 SHARDED=$(printf '%s' "$R" | sed -n 's/.*"output": \[\([^]]*\)\].*/\1/p' \

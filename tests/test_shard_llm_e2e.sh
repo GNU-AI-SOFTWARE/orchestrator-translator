@@ -10,10 +10,9 @@
 
 set -u
 
-if [ "${GNUAI_VM_TEST:-0}" != "1" ] || [ ! -e /orchestrate ]; then
-    echo "test_shard_llm_e2e: SKIP: not in the Hurd VM (GNUAI_VM_TEST=1, /orchestrate mounted)"
-    exit 77
-fi
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/e2e-env.sh"
+trap host_cleanup EXIT INT TERM
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 SAY="$HERE/../scripts/llm-say.sh"
@@ -22,8 +21,8 @@ FAIL=0
 say() { printf '%s\n' "$*"; }
 fail() { say "test_shard_llm_e2e: FAIL: $*"; FAIL=1; }
 
-NLLM=$(ls -d /llm[0-9]* 2>/dev/null | grep -c .)
-[ "$NLLM" -ge 2 ] || { say "test_shard_llm_e2e: SKIP: need 2 /llm nodes, have $NLLM"; exit 77; }
+NLLM=$(count_llm)
+[ "$NLLM" -ge 2 ] || { say "test_shard_llm_e2e: SKIP: need 2 /llm nodes, have $NLLM"; exit 1; }
 
 MODEL=/tmp/gnuai-shard-llm.llm
 PROMPT_IDS="259,99"             # "abc" BPE-encoded (merge 97,98 -> 259), as genx does
@@ -44,7 +43,20 @@ digest = hashlib.sha256(hdr + params + merges + ti).digest()
 open(path, 'wb').write(hdr + params + merges + ti + digest)
 print('# model %s: %d bytes (v3 sealed)' % (path, 16 + len(params) + len(merges) + len(ti) + 32))
 PYEOF
-[ -s "$MODEL" ] || { say "SKIP: model generation failed"; exit 77; }
+[ -s "$MODEL" ] || { say "SKIP: model generation failed"; exit 1; }
+
+if [ "$ON_VM" = 0 ]; then
+    # host dir: transport: the shard plumbing must answer a JSON line
+    # (the numeric llm decode itself needs the real neuron translator)
+    R=$(orc "{\"command\": \"shard\", \"model\": \"$MODEL\", \"shards\": 2, \"run\": {\"instances\": 2, \"topologies\": [\"llm\"], \"input\": [259, 99], \"aggregate\": \"mean\"}}" 2>/dev/null)
+    case "$R" in
+        '{'*'}'*) say "host shard response (plumbing ok): $(printf '%s' "$R" | head -c 120)" ;;
+        *) fail "shard command must answer JSON on host too: $R" ;;
+    esac
+    rm -f "$MODEL"
+    [ "$FAIL" = 0 ] && say "test_shard_llm_e2e: OK (host: shard plumbing)"
+    exit "$FAIL"
+fi
 
 # --- local reference: full decode on /llm1 (argmax) ----------------------
 $SAY /llm1 "llm load $MODEL" >/dev/null 2>&1
@@ -53,7 +65,7 @@ say "local decode: '$LOCAL'"
 [ -n "$LOCAL" ] || { fail "no local generation from /llm1"; exit 1; }
 
 # --- sharded pipeline decode over /llm1,/llm2 ------------------------------
-R=$($G /orchestrate "{\"command\": \"shard\", \"model\": \"$MODEL\", \"shards\": 2, \"run\": {\"instances\": 2, \"topologies\": [\"llm\"], \"input\": [259, 99], \"aggregate\": \"mean\"}}" 2>/dev/null)
+R=$(orc "{\"command\": \"shard\", \"model\": \"$MODEL\", \"shards\": 2, \"run\": {\"instances\": 2, \"topologies\": [\"llm\"], \"input\": [259, 99], \"aggregate\": \"mean\"}}" 2>/dev/null)
 say "shard response: $R"
 printf '%s' "$R" | grep -q '"format": "llm"' || fail "not an llm shard response: $R"
 printf '%s' "$R" | grep -q '"shards": 2' || fail "shard must report 2 shards: $R"

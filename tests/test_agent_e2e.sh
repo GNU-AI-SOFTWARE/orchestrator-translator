@@ -9,10 +9,9 @@
 
 set -u
 
-if [ "${GNUAI_VM_TEST:-0}" != "1" ] || [ ! -e /orchestrate ]; then
-    echo "test_agent_e2e: SKIP: not in the Hurd VM (GNUAI_VM_TEST=1, /orchestrate mounted)"
-    exit 77
-fi
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/e2e-env.sh"
+trap host_cleanup EXIT INT TERM
 
 FAIL=0
 say() { printf '%s\n' "$*"; }

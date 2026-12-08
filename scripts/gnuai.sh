@@ -27,6 +27,33 @@ if [ "${1:-}" = "--stdin" ]; then
 else
     node=${1:?usage: gnuai.sh <node> '<commande JSON>'}
     shift
+    # Host emulation (tests/e2e-env.sh): GNUAI_HOST_WORK is set, the
+    # node is a file pair — commands append to <node>.in, the engine
+    # answers on <node>.out (one line per command).
+    if [ -n "${GNUAI_HOST_WORK:-}" ]; then
+        node=$GNUAI_HOST_WORK/$(basename "$node")
+        # byte offset before our command: the answer is everything the
+        # engine appends to <node>.out afterwards (multi-line answers
+        # like the Prometheus metrics are returned whole)
+        off=$(wc -c < "$node.out" 2>/dev/null | tr -d ' ')
+        [ -z "$off" ] && off=0
+        printf '%s\n' "$*" >> "$node.in"
+        want=$((off + 1))
+        i=0
+        R=""
+        while [ $i -lt 240 ]; do
+            have=$(wc -c < "$node.out" 2>/dev/null | tr -d ' ')
+            [ -z "$have" ] && have=0
+            if [ "$have" -ge "$want" ]; then
+                R=$(tail -c +"$want" "$node.out" 2>/dev/null)
+                [ -n "$R" ] && break
+            fi
+            sleep 0.25
+            i=$((i+1))
+        done
+        printf '%s\n' "$R"
+        return 0 2>/dev/null || exit 0
+    fi
     # NB: the translator nodes take O_APPEND writes only — a plain
     # `>` / tee (O_TRUNC) answers EROFS on /orchestrate and /db.
     printf '%s\n' "$*" >> "$node"

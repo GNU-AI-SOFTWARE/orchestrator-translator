@@ -20,6 +20,18 @@ set -u
 node=${1:?usage: llm-say.sh <node> <texte...>}
 shift
 
+# Host e2e emulation (tests/e2e-env.sh): map /llm<N> onto the dir:
+# file pair $GNUAI_HOST_WORK/llms/llm<N>.in / .out.
+if [ -n "${GNUAI_HOST_WORK:-}" ]; then
+    case "$node" in
+        /llm*) node=$GNUAI_HOST_WORK/llms/llm${node#/llm} ;;
+    esac
+    printf '%s\n' "$*" >> "$node.in"
+    sleep 0.3
+    cat "$node.out"
+    exit 0
+fi
+
 if [ -d "$node" ]; then
     # dir: transport — the "node" is the file pair <node>/llm<N>.*
     printf '%s\n' "$*" >> "$node/llm1.in"
