@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# SPDX-FileCopyrightText: 2026 Claire Ivanenka <claire@gnu-ai.org>
+# SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org>
 #
 # agent-demo.sh — three ways to script GNU AI's world agent:
 #   1. on GNU/Hurd, through the mounted /orchestrate node;

@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# SPDX-FileCopyrightText: 2026 Claire Ivanenka <claire@gnu-ai.org>
+# SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org>
 #
 # Phase 1.5 end-to-end on the Hurd VM: a .llm v3 model is decoded in
 # pipeline-parallel over 2 real /llm neurons (block ranges via

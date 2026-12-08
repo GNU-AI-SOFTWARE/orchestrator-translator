@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# SPDX-FileCopyrightText: 2026 Claire Ivanenka <claire@gnu-ai.org>
+# SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org>
 #
 # Phase 4.1 end-to-end on the Hurd VM: a 32-instance run must be placed
 # over 4 logical nodes (8/8/8/8, 32/32 OK) when /orchestrate runs with

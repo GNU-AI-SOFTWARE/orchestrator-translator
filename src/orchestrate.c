@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * SPDX-FileCopyrightText: 2026 Claire Ivanenka <claire@gnu-ai.org> */
+ * SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org> */
 
 /*
  * orchestrate.c — The command engine of /orchestrate.
@@ -368,6 +368,7 @@ build_result (void)
  * ------------------------------------------------------------------- */
 
 static void *run_worker (void *arg);
+static void replay_pending_spool (void);   /* pending spool (chaos) */
 static void resolve_auto_topologies (struct orc_descriptor *desc);
 static int ensure_online (int n);          /* phase 4.3 */
 
@@ -3443,6 +3444,7 @@ orc_engine_init (const struct orc_config *cfg)
   orc_instio_set_fleet (&eng.io, cfg->fleet > 0 ? cfg->fleet : ORC_MAX_INSTANCES);
   if (orc_storage_open (&eng.storage, cfg->storage, cfg->conninfo) < 0)
     return -1;
+  replay_pending_spool ();   /* chaos: runs spooled while /db was down */
   eng.valid = true;
   eng.has_run = false;
   eng.run_state = RUN_IDLE;
@@ -3494,6 +3496,69 @@ orc_engine_shutdown (void)
   orc_storage_close (eng.storage);
   eng.storage = NULL;
   eng.valid = false;
+}
+
+/* ---------------------------------------------------------------------
+ *  Pending spool (rapport chaos 2026-12-08): a run whose persistence
+ *  fails because /db is down (ORC_ST_TRANSPORT -> EIO) used to be
+ *  lost.  The raw command line is appended to a local spool and
+ *  replayed at the next engine init, once /db answers again.  Only
+ *  lines whose storage write FAILED are spooled, so a replay can
+ *  never duplicate a persisted run.
+ * ------------------------------------------------------------------- */
+static bool replaying_spool = false;
+
+static const char *
+spool_path (void)
+{
+  const char *env = getenv ("ORC_PENDING_SPOOL");
+
+  if (env != NULL && env[0] != '\0')
+    return env;
+  /* /root survives reboots on the Hurd VM; /tmp is a tmpfs there */
+  return access ("/root", W_OK) == 0 ? "/root/orchestrate-pending.spool"
+                                     : "/tmp/orchestrate-pending.spool";
+}
+
+static void
+spool_pending_line (const char *line, size_t len)
+{
+  FILE *f;
+
+  if (replaying_spool || len == 0)
+    return;
+  f = fopen (spool_path (), "a");
+  if (f == NULL)
+    return;
+  fwrite (line, 1, len, f);
+  fputc ('\n', f);
+  fclose (f);
+}
+
+static void
+replay_pending_spool (void)
+{
+  char line[ORC_MAX_LINE + 1];
+  FILE *f = fopen (spool_path (), "r");
+
+  if (f == NULL)
+    return;
+  replaying_spool = true;
+  while (fgets (line, sizeof line, f) != NULL)
+    {
+      size_t n = strlen (line);
+
+      while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+        line[--n] = '\0';
+      if (n > 0)
+        orc_engine_process_line (line, n);
+    }
+  replaying_spool = false;
+  fclose (f);
+  /* storage answered for every replayed line: the spool is drained */
+  f = fopen (spool_path (), "w");
+  if (f != NULL)
+    fclose (f);
 }
 
 int
@@ -3548,6 +3613,8 @@ orc_engine_process_line (const char *line, size_t len)
     case ORC_CMD_RUN:
       /* submit_run takes the lock itself (it spawns the worker). */
       rc = submit_run (&req.desc);
+      if (rc < 0)
+        spool_pending_line (line, len);   /* /db down: replay at boot */
       return rc;
 
     case ORC_CMD_FETCH:
@@ -3558,7 +3625,10 @@ orc_engine_process_line (const char *line, size_t len)
 
     case ORC_CMD_FETCH_RUN:
       /* fetch once, then submit with the tokenized vector. */
-      return do_fetch_run (&req);
+      rc = do_fetch_run (&req);
+      if (rc < 0)
+        spool_pending_line (line, len);
+      return rc;
 
     case ORC_CMD_HISTORY:
       /* do_history builds the slot under the lock itself; the

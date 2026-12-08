@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# SPDX-FileCopyrightText: 2026 Claire Ivanenka <claire@gnu-ai.org>
+# SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org>
 #
 # Acceptance test of the world-agent command ({"command": "agent"}).
 # The LLM is SCRIPTED BY ONE SIMPLE FILE — tests/llm-stub.sh — which
