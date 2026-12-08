@@ -26,6 +26,19 @@ par un bump de `version`.
 
 ## [Unreleased]
 
+### Fixed
+- `instio.c` : timeout de 30 s (poll + O_NONBLOCK) sur les lectures ET
+  écritures des nœuds /llm<N> — un neurone mort ne bloque plus le thread
+  de commandes indéfiniment (wedge de /orchestrate sous QEMU)
+- bits +x restaurés sur les scripts shebang (hurd_vm.py, e2e-local.sh)
+
+### Added
+- `tests/e2e-env.sh` : les 8 tests e2e tournent aussi sur le host Linux
+  (émulation des nœuds /orchestrate, /db, /llm1..32 par paires .in/.out
+  pompées vers des moteurs stdio persistants + PostgreSQL jetable) —
+  plus de SKIP hors VM ; `gnuai.sh`/`llm-say.sh` modes host
+
+
 ### Ajouté (post-0.1.2)
 
 - **Phase 7.1 — collecte continue (e2e)** : `test_autolearn_e2e.sh`
