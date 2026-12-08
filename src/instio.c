@@ -20,11 +20,19 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+/* Read timeout on a /llm<N> node (ms).  A dead or wedged neuron
+ * translator must not block the command thread forever — that is
+ * what used to wedge /orchestrate under QEMU load (chaos report
+ * 2026-12-08): canary/scheduler reads hung with no timeout and every
+ * later command queued behind them. */
+#define ORC_INST_READ_TIMEOUT_MS 30000
 
 int
 orc_instio_open (struct orc_instio *io, const char *spec,
@@ -219,13 +227,33 @@ orc_inst_write (struct orc_inst *inst, const char *line)
 
   if (inst->io->mode == 0)
     {
-      /* One write RPC is one command on the neuron side. */
-      fd = open (inst->path, O_WRONLY);
+      /* One write RPC is one command on the neuron side.  O_NONBLOCK
+       * + poll: a wedged translator must not block the command thread
+       * on write either (same chaos-report wedge as the read side). */
+      fd = open (inst->path, O_WRONLY | O_NONBLOCK);
       if (fd < 0)
         rc = -1;
       else
         {
-          ssize_t w = write (fd, wbuf, len + 1);
+          int waited = 0;
+          ssize_t w = -1;
+          for (;;)
+            {
+              struct pollfd pfd = { fd, POLLOUT, 0 };
+              int pr = poll (&pfd, 1, 100);
+              if (pr < 0 && errno == EINTR)
+                continue;
+              if (pr <= 0)
+                {
+                  waited += 100;
+                  if (pr < 0 || waited >= ORC_INST_READ_TIMEOUT_MS)
+                    break;
+                  continue;
+                }
+              w = write (fd, wbuf, len + 1);
+              if (w >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+                break;
+            }
 
           if (w != (ssize_t) (len + 1))
             rc = -1;
@@ -279,16 +307,40 @@ orc_inst_read (struct orc_inst *inst, char *buf, size_t cap)
       rpath = pathbuf;
     }
 
-  fd = open (rpath, O_RDONLY);
+  fd = open (rpath, O_RDONLY | O_NONBLOCK);
   if (fd < 0)
     return -1;
 
+  int waited = 0;
   for (;;)
     {
+      struct pollfd pfd = { fd, POLLIN, 0 };
+      int pr = poll (&pfd, 1, 100);
+      if (pr < 0)
+        {
+          if (errno == EINTR)
+            continue;
+          close (fd);
+          return -1;
+        }
+      waited += 100;
+      if (pr == 0)
+        {
+          /* no answer within the timeout: the node is dead or wedged */
+          if (waited >= ORC_INST_READ_TIMEOUT_MS)
+            {
+              close (fd);
+              errno = ETIMEDOUT;
+              return -1;
+            }
+          continue;
+        }
       ssize_t r = read (fd, buf + total, cap - total);
 
       if (r < 0)
         {
+          if (errno == EAGAIN || errno == EWOULDBLOCK)
+            continue;
           close (fd);
           return -1;
         }
