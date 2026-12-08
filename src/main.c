@@ -98,6 +98,31 @@ print_help (void)
         " <https://github.com/gnu-ai/orchestrator-translator/issues>.\n");
 }
 
+/* Parse a strictly numeric option value in [lo, hi]; anything else is
+ * a hard error (atoi () would silently turn garbage into 0). */
+static long long
+opt_ll (const char *s, const char *opt, long long lo, long long hi)
+{
+    char *end;
+    errno = 0;
+    long long v = strtoll (s, &end, 10);
+
+    if (errno != 0 || end == s || *end != '\0' || v < lo || v > hi)
+        {
+            fprintf (stderr, "orchestrator-translator: %s: invalid value"
+                     " '%s' (want integer in [%lld, %lld])\n",
+                     opt, s, lo, hi);
+            exit (EXIT_FAILURE);
+        }
+    return v;
+}
+
+static int
+opt_int (const char *s, const char *opt, int lo, int hi)
+{
+    return (int) opt_ll (s, opt, lo, hi);
+}
+
 /* Hand written option parsing, shared in spirit with the Hurd
  * entry point: no argp dependency, the same GNU answers. */
 static bool
@@ -123,6 +148,14 @@ handle_options (int argc, char *argv[], struct orc_config *cfg)
                     cfg->mount = false;
                     continue;
                 }
+            if (strcmp (argv[i], "--no-autoscale") == 0)
+                {
+                    /* no argument: must be tested BEFORE the
+                     * "requires an argument" check below, otherwise a
+                     * trailing --no-autoscale is rejected */
+                    cfg->autoscale = false;
+                    continue;
+                }
             if (i + 1 >= argc)
                 {
                     fprintf (stderr, "orchestrator-translator:"
@@ -132,20 +165,20 @@ handle_options (int argc, char *argv[], struct orc_config *cfg)
             if (strcmp (argv[i], "--instances") == 0)
                 cfg->instio = argv[++i];
             else if (strcmp (argv[i], "--nodes") == 0)
-                cfg->nodes = atoi (argv[++i]);
+                cfg->nodes = opt_int (argv[++i], "--nodes", 1, 1024);
             else if (strcmp (argv[i], "--fleet") == 0)
-                cfg->fleet = atoi (argv[++i]);
+                cfg->fleet = opt_int (argv[++i], "--fleet", 1, 4096);
             else if (strcmp (argv[i], "--min-instances") == 0)
-                cfg->min_online = atoi (argv[++i]);
+                cfg->min_online = opt_int (argv[++i], "--min-instances",
+                                           0, 4096);
             else if (strcmp (argv[i], "--max-instances") == 0)
-                cfg->max_online = atoi (argv[++i]);
+                cfg->max_online = opt_int (argv[++i], "--max-instances",
+                                           1, 4096);
             else if (strcmp (argv[i], "--idle-timeout") == 0)
-                cfg->idle_timeout = atoll (argv[++i]);
-            else if (strcmp (argv[i], "--no-autoscale") == 0)
                 {
-                    cfg->autoscale = false;
-                    i++;
-                    continue;
+                    long long v = opt_ll (argv[++i], "--idle-timeout",
+                                          0, 31536000LL);
+                    cfg->idle_timeout = v;
                 }
             else if (strcmp (argv[i], "--neuron") == 0)
                 cfg->neuron_bin = argv[++i];
