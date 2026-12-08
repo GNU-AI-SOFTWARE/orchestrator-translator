@@ -12,6 +12,26 @@
  * answer with its reason.
  */
 #include "contract.h"
+/*
+ * ---------------------------------------------------------------------
+ *  NOTE DU DÉVELOPPEUR (style Delannoy)
+ * ---------------------------------------------------------------------
+ *  Rôle de ce fichier : l'analyseur syntaxique du contrat JSON de
+ *  /orchestrate.  Un seul passage, sans allocation, sur une ligne :
+ *  on remplit une struct orc_request, et toute entrée douteuse produit
+ *  une réponse "invalid" lisible avec la clé incriminée.
+ *
+ *  Règles de robustesse (audit) :
+ *    - tout entier est parsé par parse_ll() qui SATURÉ à LLONG_MAX :
+ *      une chaîne de 30 chiffres ne doit jamais provoquer de
+ *      dépassement signé (comportement indéterminé) ;
+ *    - les champs numériques sont ensuite validés par plage
+ *      (target/min/max/idle_timeout/shards/run_id/...) ;
+ *    - aucune copie dans un tampon fixe sans vérification préalable
+ *      de la longueur.
+ * ---------------------------------------------------------------------
+ */
+#include "contract.h"
 #include "contract_internal.h"
 
 #include <stdio.h>

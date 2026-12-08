@@ -22,6 +22,34 @@
 #include <config.h>
 #endif
 #ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+/*
+ * ---------------------------------------------------------------------
+ *  NOTE DU DÉVELOPPEUR (style Delannoy)
+ * ---------------------------------------------------------------------
+ *  Rôle de ce fichier : le MOTEUR de /orchestrate.  Il reçoit les
+ *  commandes JSON (une par ligne), les fait exécuter par un thread
+ *  worker sur la flotte /llm1..N via le scheduler, agrège les sorties,
+ *  persiste tout dans /db et publie la réponse dans un slot unique.
+ *
+ *  Contrat de concurrence (à respecter impérativement) :
+ *    - eng.lock protège l'état du moteur (run courant, file, slot) ;
+ *    - io_lock protège eng.io (la flotte) — ORDRE GLOBAL :
+ *      toujours eng.lock -> io_lock, jamais l'inverse ;
+ *    - le worker NE prend PAS io_lock pendant toute la durée d'un run
+ *      (sinon les commandes status/read, qui passent par io_online(),
+ *      bloqueraient jusqu'à la fin du run) : le compteur online est
+ *      atomique et cancel_check lit les champs d'annulation en
+ *      chargements atomiques (__atomic_load_n), ce qui évite toute
+ *      inversion de locks ;
+ *    - le worker reçoit une COPIE heap du descripteur (eng.pending est
+ *      réutilisé par la commande suivante) ;
+ *    - do_replay / do_canary écrivent le slot de réponse sous eng.lock.
+ *
+ *  Pièges corrigés après audit : double unlock dans do_replay,
+ *  unlock sans lock, écritures du slot hors lock dans do_canary.
+ * ---------------------------------------------------------------------
+ */
 #define _GNU_SOURCE 1        /* PTHREAD_MUTEX_RECURSIVE for eng.lock */
 #endif
 
@@ -463,14 +491,14 @@ run_worker (void *arg)
   run_id = eng.run_id;
   pthread_mutex_unlock (&eng.lock);
 
-  /* Hold io_lock across the scheduler pass (documented lock order:
-   * eng.lock -> io_lock, never the reverse).  cancel_check reads the
-   * cancel fields with atomic loads, so it never takes eng.lock while
-   * we hold io_lock. */
-  pthread_mutex_lock (&eng.io_lock);
+  /* Deliberately NO io_lock across the whole scheduler pass: holding it
+   * for the entire run would block every status/read command (they go
+   * through io_online()/io_nodes()) until the run finishes.  eng.io's
+   * online counter is atomic and scale_to is its only writer, and
+   * cancel_check reads the cancel fields with atomic loads, so the
+   * scheduler pass stays safe without the lock. */
   int sched_rc = orc_scheduler_run (&eng.io, eng.storage, &desc, run_id,
                                     &sched, cancel_check, NULL);
-  pthread_mutex_unlock (&eng.io_lock);
   if (sched_rc < 0)
     {
       pthread_mutex_lock (&eng.lock);

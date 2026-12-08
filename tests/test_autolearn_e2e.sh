@@ -22,13 +22,34 @@ say() { printf '%s\n' "$*"; }
 fail() { say "test_autolearn_e2e: FAIL: $*"; FAIL=1; }
 
 # the previous test may have remounted /orchestrate asynchronously:
-# wait until a translator is REALLY attached (query fails = mounted)
+# wait until a translator is REALLY attached (query fails = mounted);
+# if it is still down, remount it ourselves instead of skipping
+remount_orc() {
+    settrans -fg /orchestrate 2>/dev/null
+    sleep 1
+    rm -f /orchestrate 2>/dev/null
+    touch /orchestrate 2>/dev/null
+    setsid nohup settrans -a /orchestrate \
+        /root/src/orchestrator-translator/src/orchestrator-translator \
+        --storage db:/db --instances node:/llm \
+        --neuron /root/src/neuron-translator/src/sigmoid-neuron-translator \
+        --no-mount --nodes 4 --fleet 32 --min-instances 4 --idle-timeout 60 \
+        >/dev/null 2>&1 &
+}
 i=0; while [ $i -lt 10 ]; do
     settrans /orchestrate >/dev/null 2>&1 || break
     sleep 1; i=$((i+1))
 done
 if [ $i -ge 10 ]; then
-    say "SKIP: /orchestrate not mounted after previous test cleanup"
+    say "remounting /orchestrate (was down after previous test)"
+    remount_orc
+    i=0; while [ $i -lt 10 ]; do
+        settrans /orchestrate >/dev/null 2>&1 || break
+        sleep 1; i=$((i+1))
+    done
+fi
+if [ $i -ge 10 ]; then
+    say "SKIP: /orchestrate not mounted even after remount"
     exit 77
 fi
 

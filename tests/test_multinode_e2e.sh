@@ -22,14 +22,74 @@ fail() { say "test_multinode_e2e: FAIL: $*"; FAIL=1; }
 NLLM=$(ls -d /llm[0-9]* 2>/dev/null | grep -c .)
 [ "$NLLM" -ge 32 ] || { say "test_multinode_e2e: SKIP: need 32 /llm nodes, have $NLLM"; exit 77; }
 
-# the orchestrator must run with --nodes 4 for this test
-S=$(printf '{"command": "status"}' | true)
-ST=$($G /orchestrate '{"command": "status"}' 2>/dev/null)
+# the orchestrator must run with --nodes 4 for this test.  A previous
+# e2e may have left /orchestrate down or started with other flags, so
+# the test remounts it itself and WAITS for the status to show
+# "nodes": 4 instead of skipping on a stale state.
+remount_orch_nodes4() {
+    settrans -fg /orchestrate 2>/dev/null
+    sleep 1
+    rm -f /orchestrate 2>/dev/null
+    touch /orchestrate 2>/dev/null
+    setsid nohup settrans -a /orchestrate \
+        /root/src/orchestrator-translator/src/orchestrator-translator \
+        --storage db:/db --instances node:/llm \
+        --neuron /root/src/neuron-translator/src/sigmoid-neuron-translator \
+        --no-mount --nodes 4 --fleet 32 --min-instances 4 --idle-timeout 60 \
+        >/dev/null 2>&1 &
+}
+
+ST=""
+att=0
+while [ $att -lt 6 ]; do
+    if settrans /orchestrate >/dev/null 2>&1; then
+        # query succeeded = plain placeholder file, translator down:
+        # remount, then WAIT for the attach (query must start failing)
+        remount_orch_nodes4
+        w=0
+        while [ $w -lt 15 ]; do
+            settrans /orchestrate >/dev/null 2>&1 || break
+            sleep 1; w=$((w+1))
+        done
+        att=$((att+1))
+        continue
+    fi
+    ST=$($G /orchestrate '{"command": "status"}' 2>/dev/null)
+    case "$ST" in
+        *'"nodes": 4'*) break ;;
+        *) sleep 2 ;;
+    esac
+    att=$((att+1))
+done
 printf '%s' "$ST" | grep -q '"nodes": 4' \
-    || { say "test_multinode_e2e: SKIP: /orchestrate not started with --nodes 4"; exit 77; }
+    || { say "test_multinode_e2e: SKIP: /orchestrate not started with --nodes 4 (after remount attempts)"; exit 77; }
+
+# wait until the engine is idle and answering, so the run below is not
+# written into a placeholder file while the translator is still attaching
+i=0; while [ $i -lt 10 ]; do
+    ST=$($G /orchestrate '{"command": "status"}' 2>/dev/null)
+    case "$ST" in
+        *'"state": "idle"'*) break ;;
+        *) sleep 2; i=$((i+1)) ;;
+    esac
+done
 
 # --- 32-instance run over 4 nodes --------------------------------------
+# send the run and CHECK the answer carries a run_id; if the node was
+# still attaching (answer is not JSON), remount once and resend
 R=$($G /orchestrate '{"instances": 32, "topologies": ["4,4,2"], "input": [0.1,0.2,0.3,0.4], "aggregate": "mean"}' 2>/dev/null)
+case "$R" in
+    *'"run_id"'*|*'"busy"'*) ;;
+    *)
+        say "run not accepted (stale node?), remounting and resending: $R"
+        remount_orch_nodes4
+        i=0; while [ $i -lt 10 ]; do
+            ST=$($G /orchestrate '{"command": "status"}' 2>/dev/null)
+            case "$ST" in *'"state": "idle"'*) break ;; *) sleep 2; i=$((i+1));; esac
+        done
+        R=$($G /orchestrate '{"instances": 32, "topologies": ["4,4,2"], "input": [0.1,0.2,0.3,0.4], "aggregate": "mean"}' 2>/dev/null)
+        ;;
+esac
 say "run response: $(printf '%s' "$R" | head -c 160)"
 
 # poll the status until the run is done (the run is asynchronous);
@@ -38,7 +98,6 @@ ST=""
 for i in $(seq 1 15); do
     sleep 2
     ST=$($G /orchestrate '{"command": "status"}' 2>/dev/null)
-    case "$ST" in *'"state"'*) ;; *) sh /root/scripts-guest-boot.sh >/dev/null 2>&1; ST=$($G /orchestrate '{"command": "status"}' 2>/dev/null);; esac
     case "$ST" in *'"state": "done"'*|*'"state": "failed"'*) break;; esac
 done
 say "status: $(printf '%s' "$ST" | head -c 400)"

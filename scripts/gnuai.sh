@@ -30,5 +30,16 @@ else
     # NB: the translator nodes take O_APPEND writes only — a plain
     # `>` / tee (O_TRUNC) answers EROFS on /orchestrate and /db.
     printf '%s\n' "$*" >> "$node"
-    cat "$node"
+    # The answer is written back asynchronously: poll a little instead
+    # of reading once (an immediate cat can return an empty/stale slot
+    # under load, which used to make the e2e tests flake).
+    i=0
+    R=""
+    while [ $i -lt 20 ]; do
+        R=$(cat "$node" 2>/dev/null)
+        [ -n "$R" ] && break
+        sleep 0.5
+        i=$((i+1))
+    done
+    printf '%s\n' "$R"
 fi
