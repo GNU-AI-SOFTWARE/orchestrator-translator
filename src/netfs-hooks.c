@@ -176,6 +176,10 @@ netfs_get_dirents (struct iouser *cred, struct node *dir, int entry,
   (void) bufsize;
   (void) dir;
 
+  /* entry is caller-controlled: a negative index would read before the
+   * names[] table (OOB). */
+  if (entry < 0)
+    return EINVAL;
   if (entry >= nnames)
     {
       *amt = 0;

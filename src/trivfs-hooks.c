@@ -233,8 +233,14 @@ trivfs_S_io_readable (struct trivfs_protid *cred,
   if (pod == NULL)
     return EOPNOTSUPP;
 
-  *amount = (vm_size_t) (orc_engine_response_len ()
-                         - pod->read_offset);
+  /* Clamp at zero: read_offset can exceed the current response length
+   * after a new, shorter response was posted; the subtraction would
+   * otherwise wrap to a huge vm_size_t. */
+  {
+    size_t len = orc_engine_response_len ();
+    *amount = (vm_size_t) (pod->read_offset < len ? len - pod->read_offset
+                                                  : 0);
+  }
   return 0;
 }
 

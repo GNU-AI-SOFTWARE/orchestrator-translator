@@ -17,6 +17,38 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
+
+/* Parse a decimal integer field: digits only (optional leading '-'),
+ * saturating instead of overflowing on absurdly long digit runs.
+ * Returns false (and leaves *out untouched) on a malformed value. */
+static bool
+parse_ll (const char *s, long long *out)
+{
+  const char *p = s;
+  bool neg = false;
+  long long v = 0;
+
+  if (*p == '-')
+    {
+      neg = true;
+      p++;
+    }
+  if (*p == '\0')
+    return false;
+  for (; *p; p++)
+    {
+      if (*p < '0' || *p > '9')
+        return false;
+      if (v > (LLONG_MAX - 9) / 10)
+        v = LLONG_MAX;            /* saturate, never overflow */
+      else
+        v = v * 10 + (*p - '0');
+    }
+  *out = neg ? -v : v;
+  return true;
+}
+
 /* ---------------------------------------------------------------------
  *  orc_parse — one command line to one request.
  * ------------------------------------------------------------------- */
@@ -258,32 +290,14 @@ orc_parse (const char *line, size_t len,
             memcpy (numbuf, sc.s + v0, v1 - v0);
             numbuf[v1 - v0] = '\0';
             {
-              const char *p = numbuf;
-              bool neg = false;
               long long v = 0;
 
-              if (*p == '-')
-                {
-                  neg = true;
-                  p++;
-                }
-              if (*p == '\0')
+              if (!parse_ll (numbuf, &v))
                 {
                   req->invalid = ORC_INVALID_TYPE;
                   set_detail (req, keybuf);
                   return;
                 }
-              for (; *p; p++)
-                if (*p < '0' || *p > '9')
-                  {
-                    req->invalid = ORC_INVALID_TYPE;
-                    set_detail (req, keybuf);
-                    return;
-                  }
-              for (p = numbuf + (neg ? 1 : 0); *p; p++)
-                v = v * 10 + (*p - '0');
-              if (neg)
-                v = -v;
               if (strcmp (keybuf, "target") == 0)
                 {
                   req->scale_target = v;
@@ -316,6 +330,35 @@ orc_parse (const char *line, size_t len,
               req->command = ORC_CMD_INVALID;
               req->invalid = ORC_INVALID_VALUE;
               set_detail (req, "target");
+              return;
+            }
+          /* the other autoscale fields must stay inside their usable
+           * ranges; an out-of-range value is rejected, not clamped */
+          if (strcmp (keybuf, "min") == 0
+              && (req->min_online < 0
+                  || req->min_online > ORC_MAX_INSTANCES))
+            {
+              req->command = ORC_CMD_INVALID;
+              req->invalid = ORC_INVALID_VALUE;
+              set_detail (req, "min");
+              return;
+            }
+          if (strcmp (keybuf, "max") == 0
+              && (req->max_online < 1
+                  || req->max_online > ORC_MAX_INSTANCES))
+            {
+              req->command = ORC_CMD_INVALID;
+              req->invalid = ORC_INVALID_VALUE;
+              set_detail (req, "max");
+              return;
+            }
+          if (strcmp (keybuf, "idle_timeout") == 0
+              && (req->idle_timeout < 0
+                  || req->idle_timeout > 31536000LL))   /* 1 year, s */
+            {
+              req->command = ORC_CMD_INVALID;
+              req->invalid = ORC_INVALID_VALUE;
+              set_detail (req, "idle_timeout");
               return;
             }
         }
@@ -383,7 +426,12 @@ orc_parse (const char *line, size_t len,
               }
             memcpy (numbuf, sc.s + v0, v1 - v0);
             numbuf[v1 - v0] = '\0';
-            req->shards = atoll (numbuf);
+            if (!parse_ll (numbuf, &req->shards))
+              {
+                req->invalid = ORC_INVALID_TYPE;
+                set_detail (req, "shards");
+                return;
+              }
           }
           req->has_shards = true;
         }
@@ -473,7 +521,12 @@ orc_parse (const char *line, size_t len,
               }
             memcpy (numbuf, sc.s + v0, v1 - v0);
             numbuf[v1 - v0] = '\0';
-            req->max_turns = atoll (numbuf);
+            if (!parse_ll (numbuf, &req->max_turns))
+              {
+                req->invalid = ORC_INVALID_TYPE;
+                set_detail (req, "max_turns");
+                return;
+              }
           }
         }
       else if (strcmp (keybuf, "instance") == 0)
@@ -496,7 +549,12 @@ orc_parse (const char *line, size_t len,
               }
             memcpy (numbuf, sc.s + v0, v1 - v0);
             numbuf[v1 - v0] = '\0';
-            req->agent_instance = atoll (numbuf);
+            if (!parse_ll (numbuf, &req->agent_instance))
+              {
+                req->invalid = ORC_INVALID_TYPE;
+                set_detail (req, "agent_instance");
+                return;
+              }
           }
         }
       else if (strcmp (keybuf, "fleet") == 0)
@@ -520,7 +578,12 @@ orc_parse (const char *line, size_t len,
               }
             memcpy (numbuf, sc.s + v0, v1 - v0);
             numbuf[v1 - v0] = '\0';
-            req->agent_fleet = atoll (numbuf);
+            if (!parse_ll (numbuf, &req->agent_fleet))
+              {
+                req->invalid = ORC_INVALID_TYPE;
+                set_detail (req, "agent_fleet");
+                return;
+              }
           }
         }
       else if (strcmp (keybuf, "budget") == 0)
@@ -544,7 +607,12 @@ orc_parse (const char *line, size_t len,
               }
             memcpy (numbuf, sc.s + v0, v1 - v0);
             numbuf[v1 - v0] = '\0';
-            req->agent_budget = atoll (numbuf);
+            if (!parse_ll (numbuf, &req->agent_budget))
+              {
+                req->invalid = ORC_INVALID_TYPE;
+                set_detail (req, "agent_budget");
+                return;
+              }
           }
         }
       else if (strcmp (keybuf, "rounds") == 0)
@@ -568,7 +636,12 @@ orc_parse (const char *line, size_t len,
               }
             memcpy (numbuf, sc.s + v0, v1 - v0);
             numbuf[v1 - v0] = '\0';
-            req->rounds = atoll (numbuf);
+            if (!parse_ll (numbuf, &req->rounds))
+              {
+                req->invalid = ORC_INVALID_TYPE;
+                set_detail (req, "rounds");
+                return;
+              }
           }
           if (req->rounds < 1 || req->rounds > 64)
             {
@@ -597,7 +670,12 @@ orc_parse (const char *line, size_t len,
               }
             memcpy (numbuf, sc.s + v0, v1 - v0);
             numbuf[v1 - v0] = '\0';
-            req->run_id = atoll (numbuf);
+            if (!parse_ll (numbuf, &req->run_id))
+              {
+                req->invalid = ORC_INVALID_TYPE;
+                set_detail (req, "run_id");
+                return;
+              }
           }
         }
       else if (strcmp (keybuf, "instances") == 0

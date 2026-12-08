@@ -351,9 +351,13 @@ cancel_check (void *ctx)
   bool r;
 
   (void) ctx;
-  pthread_mutex_lock (&eng.lock);
-  r = eng.cancel_run_id != 0 && eng.cancel_run_id == eng.run_id;
-  pthread_mutex_unlock (&eng.lock);
+  /* Atomic loads only: this predicate runs while the worker holds
+   * io_lock, and taking eng.lock here would invert the global lock
+   * order eng.lock -> io_lock. */
+  long long cancel = __atomic_load_n (&eng.cancel_run_id, __ATOMIC_RELAXED);
+  long long live   = __atomic_load_n (&eng.run_id, __ATOMIC_RELAXED);
+
+  r = cancel != 0 && cancel == live;
   return r;
 }
 
@@ -403,10 +407,21 @@ start_queued_head (void)
       eng.inst[i].node = 0;
     }
   pthread_mutex_unlock (&eng.lock);
-  if (pthread_create (&ntid, NULL, run_worker, &eng.pending) == 0)
-    pthread_detach (ntid);
-  else
-    run_worker (&eng.pending);         /* inline fallback */
+  /* Pass the worker its own copy: eng.pending is overwritten by the
+   * next queued command while the worker is still copying it. */
+  {
+    struct orc_descriptor *pd = malloc (sizeof *pd);
+
+    if (pd)
+      *pd = eng.pending;
+    if (pd && pthread_create (&ntid, NULL, run_worker, pd) == 0)
+      pthread_detach (ntid);
+    else
+      {
+        run_worker (pd);   /* run_worker frees the copy */
+
+      }
+  }
 }
 
 /* Worker thread of the current run: execute the descriptor over
@@ -431,7 +446,15 @@ run_worker (void *arg)
   /* 64 KiB raw descriptor: keep it off the (small) thread stack.
    * One run at a time (busy reject), so a static is safe. */
   static struct orc_descriptor desc;
-  desc = *(struct orc_descriptor *) arg;
+  struct orc_descriptor *heap_arg = arg;
+
+  if (heap_arg)
+    {
+      desc = *heap_arg;
+      free (heap_arg);      /* the spawner heap-copied eng.pending */
+    }
+  else
+    desc = eng.pending;     /* inline fallback, malloc failed */
   static struct orc_sched_result sched;   /* 135 KiB: off the worker stack */
   struct orc_aggregate agg;
   long long run_id;
@@ -440,11 +463,15 @@ run_worker (void *arg)
   run_id = eng.run_id;
   pthread_mutex_unlock (&eng.lock);
 
-  /* eng.io.online is atomic (scale_to is the only writer), so the
-   * scheduler pass needs no lock here — holding one for the whole run
-   * would delay cooperative cancel until the run finished. */
-  if (orc_scheduler_run (&eng.io, eng.storage, &desc, run_id, &sched,
-                         cancel_check, NULL) < 0)
+  /* Hold io_lock across the scheduler pass (documented lock order:
+   * eng.lock -> io_lock, never the reverse).  cancel_check reads the
+   * cancel fields with atomic loads, so it never takes eng.lock while
+   * we hold io_lock. */
+  pthread_mutex_lock (&eng.io_lock);
+  int sched_rc = orc_scheduler_run (&eng.io, eng.storage, &desc, run_id,
+                                    &sched, cancel_check, NULL);
+  pthread_mutex_unlock (&eng.io_lock);
+  if (sched_rc < 0)
     {
       pthread_mutex_lock (&eng.lock);
       eng.run_state = RUN_FAILED;
@@ -642,16 +669,24 @@ submit_run (const struct orc_descriptor *desc)
                 "{\"run_id\": %lld, \"state\": \"submitted\"}", run_id);
   eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
 
-  if (pthread_create (&tid, NULL, run_worker, &eng.pending) == 0)
-    pthread_detach (tid);
-  else
-    {
-      /* No thread available: run inline so the contract still
-       * holds (the response becomes the final result). */
-      pthread_mutex_unlock (&eng.lock);
-      run_worker (&eng.pending);
-      return 0;
-    }
+  {
+    /* Heap-copy the descriptor for the worker (see start_queued_head). */
+    struct orc_descriptor *pd = malloc (sizeof *pd);
+
+    if (pd)
+      *pd = eng.pending;
+    if (pd && pthread_create (&tid, NULL, run_worker, pd) == 0)
+      pthread_detach (tid);
+    else
+      {
+        /* No thread available: run inline so the contract still
+         * holds (the response becomes the final result). */
+        pthread_mutex_unlock (&eng.lock);
+        run_worker (pd);   /* NULL ok: falls back to eng.pending;
+                              run_worker frees the copy */
+        return 0;
+      }
+  }
   pthread_mutex_unlock (&eng.lock);
   return 0;
 }
@@ -1536,13 +1571,10 @@ do_replay (long long run_id)
         goto r_unlock;
       }
 
-  pthread_mutex_unlock (&eng.lock);
-
-  pthread_mutex_unlock (&eng.lock);
-
   /* One run at a time: replay while a run is live would fight over
-   * the instances. */
-  pthread_mutex_lock (&eng.lock);
+   * the instances.  The lock is still held from the top of the
+   * function; the busy path leaves through r_unlock like the other
+   * early exits. */
   if (eng.has_run && eng.run_state == RUN_RUNNING)
     {
       eng.runs_rejected_busy++;
@@ -1551,9 +1583,12 @@ do_replay (long long run_id)
                     "\"state\": \"running\"}", eng.run_id);
       eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
                        ? (size_t) w : 0;
-      pthread_mutex_unlock (&eng.lock);
-      return;
+      goto r_unlock;
     }
+
+  /* Release eng.lock for the long replay execution (lock order stays
+   * eng.lock -> io_lock / eng.lock -> storage; no one takes them in
+   * the reverse order). */
   pthread_mutex_unlock (&eng.lock);
 
   /* Persist the replay as its own run, then execute it. */
@@ -1562,8 +1597,10 @@ do_replay (long long run_id)
   if (orc_storage_write_run (eng.storage, &run_row, &new_id) ==
       ORC_ST_TRANSPORT)
     {
+      pthread_mutex_lock (&eng.lock);
       slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
                                        ORC_INVALID_VALUE, "transport"));
+      pthread_mutex_unlock (&eng.lock);
       return;
     }
 
@@ -1575,12 +1612,14 @@ do_replay (long long run_id)
   if (replay_rc < 0
       || orc_aggregate (req2.desc.aggregate, &sched, &agg) < 0)
     {
+      pthread_mutex_lock (&eng.lock);
       w = snprintf (eng.slot, sizeof eng.slot,
                     "{\"command\": \"replay\", \"run_id\": %lld, "
                     "\"replay_run_id\": %lld, \"error\": \"replay_failed\"}",
                     run_id, new_id);
       eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
                        ? (size_t) w : 0;
+      pthread_mutex_unlock (&eng.lock);
       return;
     }
 
@@ -1722,6 +1761,7 @@ do_replay (long long run_id)
       strcpy (vecbuf, "[]");
     if (orc_storage_json_vector (sv, sn, histbuf, sizeof histbuf) == 0)
       strcpy (histbuf, "[]");
+    pthread_mutex_lock (&eng.lock);
     w = snprintf (eng.slot, sizeof eng.slot,
                   "{\"command\": \"replay\", \"run_id\": %lld, "
                   "\"replay_run_id\": %lld, \"match\": %s, "
@@ -1731,7 +1771,9 @@ do_replay (long long run_id)
                   vecbuf, histbuf, agg.confidence);
     eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
                      ? (size_t) w : 0;
+    pthread_mutex_unlock (&eng.lock);
   }
+  return;
 
  r_unlock:
   pthread_mutex_unlock (&eng.lock);
@@ -2680,9 +2722,11 @@ do_canary (const struct orc_request *req)
       || canary_rc < 0
       || orc_aggregate (req->desc.aggregate, &sched, &agg) < 0)
     {
+      pthread_mutex_lock (&eng.lock);
       w = snprintf (eng.slot, sizeof eng.slot,
                     "{\"command\": \"canary\", \"error\": \"baseline-failed\"}");
       eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
+      pthread_mutex_unlock (&eng.lock);
       return;
     }
   persist_scored_instances (base_id, &req->desc, &sched, &agg);
@@ -2701,11 +2745,13 @@ do_canary (const struct orc_request *req)
         if (canary_probe_model (canary_id, req->previous, &req->desc,
                                 ref, &rn) < 0)
           {
+            pthread_mutex_lock (&eng.lock);
             w = snprintf (eng.slot, sizeof eng.slot,
                           "{\"command\": \"canary\", \"error\": \"previous-failed\", \"canary_instance\": %d}",
                           canary_id);
             eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
                              ? (size_t) w : 0;
+            pthread_mutex_unlock (&eng.lock);
             return;
           }
         memcpy (agg.out, ref, (size_t) rn * sizeof *ref);
@@ -2718,9 +2764,11 @@ do_canary (const struct orc_request *req)
   if (canary_probe_model (canary_id, req->model, &req->desc,
                           cout, &cn) < 0)
     {
+      pthread_mutex_lock (&eng.lock);
       w = snprintf (eng.slot, sizeof eng.slot,
                     "{\"command\": \"canary\", \"error\": \"canary-failed\"}");
       eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
+      pthread_mutex_unlock (&eng.lock);
       return;
     }
   /* persist the canary probe as its own 1-instance run row */
@@ -2799,13 +2847,17 @@ do_canary (const struct orc_request *req)
 
       for (int id = 1; id <= n; id++)
         canary_load (id, req->model);
+      pthread_mutex_lock (&eng.lock);
       eng.canary_promoted++;
+      pthread_mutex_unlock (&eng.lock);
     }
   else
     {
       if (req->has_previous)
         canary_load (canary_id, req->previous);
+      pthread_mutex_lock (&eng.lock);
       eng.canary_rolled_back++;
+      pthread_mutex_unlock (&eng.lock);
     }
 
   /* 6. journal the decision */
@@ -2814,6 +2866,7 @@ do_canary (const struct orc_request *req)
   inc.kind = promote ? "canary-promote" : "canary-rollback";
   orc_storage_write_incident (eng.storage, &inc, NULL);
 
+  pthread_mutex_lock (&eng.lock);
   w = snprintf (eng.slot, sizeof eng.slot,
                 "{\"command\": \"canary\", \"decision\": \"%s\", "
                 "\"score\": %.6f, \"threshold\": %.3f, "
@@ -2822,6 +2875,7 @@ do_canary (const struct orc_request *req)
                 promote ? "promote" : "rollback", score, threshold,
                 base_id, can_id, agg.confidence, canary_id);
   eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
+  pthread_mutex_unlock (&eng.lock);
 }
 
 /* ---------------------------------------------------------------------

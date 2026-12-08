@@ -315,7 +315,14 @@ parse_descriptor (struct scanner *sc, struct orc_request *req)
                   return -1;
                 }
             for (size_t i = 0; i < n; i++)
-              v = v * 10 + (p[i] - '0');
+              {
+                /* Clamp before the multiply, same as "instances"
+                 * above: a long digit run must never overflow. */
+                if (v > 99)
+                  v = 100;
+                else
+                  v = v * 10 + (p[i] - '0');
+              }
           }
           d->priority = (int) (negative ? -v : v);
           if (d->priority < -99 || d->priority > 99)
