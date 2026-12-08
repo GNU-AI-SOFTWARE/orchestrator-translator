@@ -1738,8 +1738,35 @@ do_replay (long long run_id)
 
 }
 
+/* Truncate a JSON array body (without the brackets) to at most max
+ * bytes, cutting at the last complete element so the result stays
+ * valid JSON once the caller closes the array. */
+static void
+truncate_json_elems (char *s, size_t max)
+{
+  size_t len = strlen (s);
+
+  if (len <= max)
+    return;
+  /* walk back to the last '}' within the budget, then drop the
+   * trailing comma/space after it */
+  size_t i = max;
+
+  while (i > 0 && s[i] != '}')
+    i--;
+  if (i == 0)
+    {
+      s[0] = '\0';
+      return;
+    }
+  s[i + 1] = '\0';
+}
+
 /* do_watch (phase A4) — pure-POSIX state view: current run, recent
- * incidents and recent runs from the storage read half. */
+ * incidents and recent runs from the storage read half.  The response
+ * slot is bounded (ORC_MAX_RESPONSE): the two arrays share whatever
+ * budget is left after the fixed parts, so watch never overflows to
+ * an empty response on a busy /db. */
 static void
 do_watch (void)
 {
@@ -1760,6 +1787,22 @@ do_watch (void)
   if (orc_storage_select (eng.storage, "runs", NULL, NULL, 5,
                           runs, sizeof runs, &nruns) != ORC_ST_OK)
     runs[0] = '\0';
+
+  {
+    size_t fixed = (size_t) snprintf (NULL, 0,
+                                      "{\"command\": \"watch\", \"run\": %s, "
+                                      "\"autolearn\": {\"enabled\": %s, "
+                                      "\"threshold\": %.3f, \"archived\": %lld}, "
+                                      "\"incidents\": [], \"runs\": []}",
+                                      cur, eng.autolearn ? "true" : "false",
+                                      eng.autolearn_threshold,
+                                      eng.autolearn_count);
+    size_t budget = sizeof eng.slot > fixed + 2
+                  ? sizeof eng.slot - fixed - 2 : 0;
+
+    truncate_json_elems (inc, budget / 2);
+    truncate_json_elems (runs, budget / 2);
+  }
 
   w = snprintf (eng.slot, sizeof eng.slot,
                 "{\"command\": \"watch\", \"run\": %s, "
