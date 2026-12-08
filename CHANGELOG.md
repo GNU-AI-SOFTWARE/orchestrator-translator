@@ -16,6 +16,12 @@ par un bump de `version`.
 
 ## [0.2.0] — 2026-12-08
 
+### Fixed
+- `netfs_get_dirents` rejette un index d'entrée négatif (lecture OOB) ; `io_readable` borné à 0 (underflow)
+- parseur JSON : accumulation saturante, champs numériques validés (target/min/max/idle_timeout/shards/run_id...)
+- `do_replay` : double unlock corrigé ; `do_canary` et le worker exécutent sous les bons locks (ordre eng.lock -> io_lock respecté, cancel_check en lecture atomique) ; le worker reçoit une copie heap du descripteur
+- option `--no-autoscale` acceptée en fin de ligne ; options numériques validées (strtoll + bornes)
+
 ## [0.1.1] — 2026-11-22
 
 ## [Unreleased]
