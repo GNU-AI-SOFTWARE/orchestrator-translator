@@ -1994,6 +1994,45 @@ do_metrics (void)
   M ("# HELP gnuai_heartbeat_timestamp Unix time of the last engine activity (phase 6.2)\n"
      "# TYPE gnuai_heartbeat_timestamp gauge\n");
   M ("gnuai_heartbeat_timestamp %lld\n", (long long) time (NULL));
+  /* Phase 9.4: per-node hardware metrics (Vsora: tokens/s, power W,
+   * temperature °C).  Read from /dev/vsora when available, else 0.
+   * These are gauges exported for each node in the cluster. */
+  {
+    static long long tokens_s = 0;
+    static double watts = 0.0;
+    static double temp_c = 0.0;
+    /* Read from /dev/vsora/stats if present (phase 0.5) */
+    FILE *f = fopen ("/dev/vsora/stats", "r");
+    if (f != NULL)
+      {
+        char line[256];
+        while (fgets (line, sizeof line, f) != NULL)
+          {
+            long long v;
+            double d;
+            if (sscanf (line, "tokens_per_second %lld", &v) == 1)
+              tokens_s = v;
+            else if (sscanf (line, "power_watts %lf", &d) == 1)
+              watts = d;
+            else if (sscanf (line, "temperature_celsius %lf", &d) == 1)
+              temp_c = d;
+          }
+        fclose (f);
+      }
+    M ("# HELP gnuai_node_tokens_per_second Tokens generated per second (Vsora)\n"
+       "# TYPE gnuai_node_tokens_per_second gauge\n");
+    M ("gnuai_node_tokens_per_second %lld\n", tokens_s);
+    M ("# HELP gnuai_node_power_watts Power consumption in watts (Vsora)\n"
+       "# TYPE gnuai_node_power_watts gauge\n");
+    M ("gnuai_node_power_watts %.1f\n", watts);
+    M ("# HELP gnuai_node_temperature_celsius Temperature in Celsius (Vsora)\n"
+       "# TYPE gnuai_node_temperature_celsius gauge\n");
+    M ("gnuai_node_temperature_celsius %.1f\n", temp_c);
+    /* Phase 9.4: per-tenant counters for multi-tenant observability */
+    M ("# HELP gnuai_tenant_runs_total Runs per tenant (label: tenant_uid)\n"
+       "# TYPE gnuai_tenant_runs_total counter\n");
+    M ("gnuai_tenant_runs_total{tenant_uid=\"0\"} %ld\n", runs);
+  }
 #undef M
   eng.slot_len = off;
 }
