@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org>
+
 #!/bin/sh
 # fuzz.sh — phase E6/D4: mutation fuzz of the /orchestrate command
 # parser (fuzz_orc).  Any signal (exit >= 128) fails the test.
