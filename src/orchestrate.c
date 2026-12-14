@@ -812,7 +812,8 @@ fetch_url (const char *url, long *status, long long *id, size_t *blen,
   shell_quote (b, sizeof b, find_httpfs ());
   snprintf (cmd, sizeof cmd,
             "settrans -g " FETCH_MOUNT " 2>/dev/null; "
-            "mkdir -p " FETCH_MOUNT "; "
+            "rm -rf " FETCH_MOUNT " 2>/dev/null; "
+            "touch " FETCH_MOUNT "; "
             "settrans -a " FETCH_MOUNT " %s %s 2>/dev/null", b, q);
   if (system (cmd) != 0)
     return -1;
