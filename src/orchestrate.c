@@ -2063,7 +2063,7 @@ do_shard_llm (const struct orc_request *req)
   int n_ids = 0;
   double hidden[ORC_LLM_D];
   int n_hidden = 0;
-  char cmd[ORC_LLM_D * 14 + 64];
+  char cmd[ORC_LLM_D * 14 + 128];
   char line[ORC_LLM_D * 14 + 8];
   long len;
   int w;
@@ -3096,7 +3096,7 @@ do_queue (void)
       n += (size_t) w;
     }
   w = snprintf (eng.slot + n, sizeof eng.slot - n, "]}");
-  eng.slot_len = w > 0 && (size_t) w < (int) (sizeof eng.slot - n)
+  eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot - n
                    ? n + (size_t) w : 0;
 }
 
