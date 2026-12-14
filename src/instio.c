@@ -428,8 +428,10 @@ orc_instio_set_fleet (struct orc_instio *io, int fleet)
   if (fleet > ORC_MAX_INSTANCES)
     fleet = ORC_MAX_INSTANCES;
   io->fleet = fleet;
-  if (atomic_load (&io->online) < 1 || atomic_load (&io->online) > fleet)
-    atomic_store (&io->online, fleet);  /* phase 4.3: default = all online */
+  /* online is NOT set here — it starts at 0 and grows only via
+   * orc_instio_scale_to (which actually mounts the nodes). */
+  if (atomic_load (&io->online) > fleet)
+    atomic_store (&io->online, fleet);
 }
 
 int
