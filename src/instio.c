@@ -96,6 +96,33 @@ orc_instio_open (struct orc_instio *io, const char *spec,
   return 0;
 }
 
+/* node mode: check whether PATH already has an active translator
+ * (settrans <path> fails with EBUSY when one is serving). */
+static int
+node_already_served (const char *path)
+{
+  pid_t pid = fork ();
+  if (pid < 0)
+    return 0;
+  if (pid == 0)
+    {
+      /* Redirect stderr to /dev/null, query the translator */
+      int devnull = open ("/dev/null", O_WRONLY);
+      if (devnull >= 0)
+        {
+          dup2 (devnull, STDERR_FILENO);
+          close (devnull);
+        }
+      execlp ("settrans", "settrans", path, (char *) NULL);
+      _exit (127);
+    }
+  int status;
+  if (waitpid (pid, &status, 0) < 0)
+    return 0;
+  /* settrans query exits 0 when a translator is active (EBUSY) */
+  return WIFEXITED (status) && WEXITSTATUS (status) == 0;
+}
+
 /* node mode: make sure the mount point exists, then attach the
  * neuron translator.  settrans replies when the translator is up,
  * so the wait is bounded by the translator itself. */
@@ -427,18 +454,25 @@ orc_instio_scale_to (struct orc_instio *io, int target)
     target = 1;
   if (target > io->fleet)
     target = io->fleet;
-  if (atomic_load (&io->online) < 1)
-    atomic_store (&io->online, io->fleet);
 
-  /* scale up: mount the missing instances, lowest id first */
+  /* scale up: mount the missing instances, lowest id first.
+   * Skip nodes that already have a translator active (e.g. mounted
+   * externally by install.sh): settrans <path> fails with EBUSY
+   * when a translator is serving the node. */
   while (atomic_load (&io->online) < target)
     {
       int id = atomic_load (&io->online) + 1;
       char path[512];
 
+      snprintf (path, sizeof path, "%s%d", io->base, id);
       if (io->mode == 0 && io->mount)
         {
-          snprintf (path, sizeof path, "%s%d", io->base, id);
+          if (node_already_served (path))
+            {
+              /* already mounted externally — just count it */
+              atomic_store (&io->online, id);
+              continue;
+            }
           if (mount_instance (io, path) < 0)
             break;                  /* mount failed: stop here */
         }

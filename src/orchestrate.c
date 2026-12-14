@@ -3499,6 +3499,13 @@ orc_engine_init (const struct orc_config *cfg)
     eng.min_online = eng.max_online;
   eng.idle_timeout = cfg->idle_timeout > 0 ? cfg->idle_timeout : 30;
   eng.idle_since = time (NULL);
+  /* Mount the minimum fleet at startup so /llm1..min are served
+   * immediately (scalable: scale up on demand via ensure_online). */
+  {
+    pthread_mutex_lock (&eng.io_lock);
+    orc_instio_scale_to (&eng.io, eng.min_online);
+    pthread_mutex_unlock (&eng.io_lock);
+  }
   eng.canary_promoted = 0;
   eng.canary_rolled_back = 0;
   eng.autolearn = false;
