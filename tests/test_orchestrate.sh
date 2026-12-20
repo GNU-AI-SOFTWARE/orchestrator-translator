@@ -114,8 +114,8 @@ printf '%s' "$L5" | grep -q '"nodes": 4' \
     || fail "status must report nodes: 4"
 printf '%s' "$L5" | grep -q '"placement": \[2,2,2,2\]' \
     || fail "8 instances over 4 nodes must place 2 per node: $L5"
-printf '%s' "$L5" | grep -q '"id": 17, "node": 1' \
-    || fail "instance ids must be spread over nodes (id 17 on node 1)"
+printf '%s' "$L5" | grep -q '"id": 3, "node": 1' \
+    || fail "instance ids must be spread over nodes (round-robin: id 3 lands on node 1): $L5"
 rm -rf "$WORK4"
 
 # --- 2c. Phase 4.2: queue/cancel contract ------------------------------
