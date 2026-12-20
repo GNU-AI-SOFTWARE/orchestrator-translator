@@ -104,7 +104,14 @@ else
             "$@"
         fi
     }
-    PGPORT=$((55400 + ($$ % 500)))
+    # pick a port that is actually free (a stale cluster from a killed
+    # run may still hold the pid-derived one)
+    PGPORT=$(python3 -c 'import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()' 2>/dev/null) || PGPORT=$((55400 + ($$ % 500)))
+    [ -n "$PGPORT" ] || PGPORT=$((55400 + ($$ % 500)))
     PGSOCK=$GNUAI_HOST_WORK/pgsock
     mkdir -p "$PGSOCK"
     CI="dbname=gnuai host=127.0.0.1 port=$PGPORT"
