@@ -33,10 +33,13 @@
 
 set -u
 
-E2E_HERE=$(cd "$(dirname "$0")" && pwd)
-E2E_TOP=$(cd "$E2E_HERE/.." && pwd)
+# NB: this file is SOURCED by tests of other repos too (httpfs…), so
+# $0 is the caller, not this file — derive our own dir from GNUAI_ROOT
+# (this file always lives in <GNUAI_ROOT>/orchestrator-translator/tests).
+E2E_TOP=$(cd "$(dirname "$0")/.." && pwd)
 GNUAI_ROOT=${GNUAI_ROOT:-$(cd "$E2E_TOP/.." && pwd)}
-ORC_BIN=$E2E_TOP/src/orchestrator-translator
+E2E_HERE=$GNUAI_ROOT/orchestrator-translator/tests
+ORC_BIN=$GNUAI_ROOT/orchestrator-translator/src/orchestrator-translator
 DB_BIN=$GNUAI_ROOT/data-base-translator/src/db-translator
 
 if [ "${GNUAI_VM_TEST:-0}" = "1" ] && [ -e /orchestrate ]; then
