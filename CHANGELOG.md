@@ -14,6 +14,8 @@ Format « Keep a Changelog », versionnage sémantique. Les contrats gelés
 de `SPEC.md` ne changent jamais silencieusement : toute évolution passe
 par un bump de `version`.
 
+## [0.2.2] — 2026-12-21
+
 ## [0.2.0] — 2026-12-08
 
 ### Fixed
