@@ -65,6 +65,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <string.h>
 #include <unistd.h>
@@ -116,6 +117,11 @@ static struct
      * scheduler_run.  Lock order everywhere: eng.lock -> io_lock,
      * never the reverse (run_worker takes io_lock alone). */
     pthread_mutex_t io_lock;
+    /* Serializes world-agent sessions (ORC_CMD_AGENT): orc_agent_run
+     * uses static buffers and may busy-poll the dir: transport for up
+     * to its 60 s deadline cap, so it must NOT run under eng.lock —
+     * a dedicated mutex keeps status & co. answering meanwhile. */
+    pthread_mutex_t agent_lock;
     int n_instances;
     struct
       {
@@ -3610,6 +3616,7 @@ orc_engine_init (const struct orc_config *cfg)
     pthread_mutex_init (&eng.lock, &attr);
     pthread_mutex_init (&eng.io_lock, &attr);
     pthread_mutexattr_destroy (&attr);
+    pthread_mutex_init (&eng.agent_lock, NULL);
   }
 
   /* Phase 4.2: resume after a crash — re-enqueue the runs /db says
@@ -3652,13 +3659,25 @@ spool_path (void)
                                      : "/tmp/orchestrate-pending.spool";
 }
 
+/* Hard cap on the spool file: while /db stays down, one raw line (up
+ * to ORC_MAX_LINE) is appended per failed run — without a bound a long
+ * outage would grow the spool without limit (disk exhaustion), and a
+ * huge spool would make the boot replay equally unbounded.  Past the
+ * cap new lines are dropped: their persistence already failed, so
+ * nothing that /db accepted is ever lost. */
+#define ORC_SPOOL_MAX (1024u * 1024u)   /* 1 MiB */
+
 static void
 spool_pending_line (const char *line, size_t len)
 {
   FILE *f;
+  struct stat sb;
 
   if (replaying_spool || len == 0)
     return;
+  if (stat (spool_path (), &sb) == 0
+      && (unsigned long long) sb.st_size >= ORC_SPOOL_MAX)
+    return;                     /* spool full: drop, never grow past the cap */
   f = fopen (spool_path (), "a");
   if (f == NULL)
     return;
@@ -3858,20 +3877,37 @@ orc_engine_process_line (const char *line, size_t len)
     case ORC_CMD_AGENT:
       /* World-agent session (docs/PROMPT-world-agent.md): one
        * synchronous loop over /llm<instance>, run persisted and
-       * archived.  Runs under the lock like status: it is a
-       * synchronous command path. */
-      pthread_mutex_lock (&eng.lock);
+       * archived.  NOT under eng.lock: in dir: mode each state read
+       * busy-polls up to the agent session deadline (hard-capped at
+       * 60 s), and holding the global lock for that long would DoS
+       * every other command (status included) engine-wide.  The
+       * dedicated agent_lock serializes agent sessions and guards the
+       * static buffers inside orc_agent_run plus the private result
+       * slot; eng.lock is taken only for the final copy into
+       * eng.slot. */
       {
-        int w = orc_agent_run (&eng.io, eng.storage, &req,
-                               eng.slot, sizeof eng.slot);
+        static char agent_slot[ORC_MAX_RESPONSE];
+        int w;
 
+        pthread_mutex_lock (&eng.agent_lock);
+        w = orc_agent_run (&eng.io, eng.storage, &req,
+                           agent_slot, sizeof agent_slot);
+        pthread_mutex_unlock (&eng.agent_lock);
+        pthread_mutex_lock (&eng.lock);
         if (w < 0)
           slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
-                                           ORC_INVALID_VALUE, "agent"));
+                                         ORC_INVALID_VALUE, "agent"));
         else
-          eng.slot_len = (size_t) w;
+          {
+            size_t n = (size_t) w < sizeof eng.slot - 1
+                       ? (size_t) w : sizeof eng.slot - 1;
+
+            memcpy (eng.slot, agent_slot, n);
+            eng.slot[n] = '\0';
+            slot_set (n);
+          }
+        pthread_mutex_unlock (&eng.lock);
       }
-      pthread_mutex_unlock (&eng.lock);
       return 0;
 
     default:

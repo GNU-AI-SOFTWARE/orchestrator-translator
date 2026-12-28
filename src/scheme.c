@@ -527,6 +527,10 @@ s_field_desc (struct orc_request *req, const char *key, struct sval v,
         {
           if (strcmp (v.str, "auto") == 0)
             d->auto_topologies = true;
+          else if (d->n_topologies >= ORC_MAX_TOPOLOGIES)
+            /* repeated #:topologies beyond the array would be an OOB
+             * write past d->topologies[ORC_MAX_TOPOLOGIES] */
+            { s_fail (req, ORC_INVALID_VALUE, "topologies"); return -1; }
           else if (strlen (v.str) < ORC_MAX_TOPOLOGY)
             strcpy (d->topologies[d->n_topologies++], v.str);
           else

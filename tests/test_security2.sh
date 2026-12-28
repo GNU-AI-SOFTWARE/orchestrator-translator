@@ -325,6 +325,9 @@ for m in /tmp/gnuai-pwned /tmp/gnuai-pwned2 /tmp/gnuai-pwned-trav /tmp/gnuai-pwn
     [ -e "$m" ] && fail "INJECTION SUCCEEDED: $m exists"
 done
 
+# repeated #:topologies beyond ORC_MAX_TOPOLOGIES must be rejected (OOB write fix)
+check "$(python3 -c "print('(run ' + '#:topologies a '*4000 + ')')")" '{"invalid": "topologies"}'
+
 if [ "$FAIL" = 0 ]; then
     say "test_security2: OK"
     exit 0

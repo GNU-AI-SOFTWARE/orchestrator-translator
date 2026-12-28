@@ -30,12 +30,32 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define AGENT_MAX_TURNS 64
 #define AGENT_DEFAULT_TURNS 16
 #define AGENT_TRACE_MAX (ORC_MAX_LINE)
 #define AGENT_PROMPT_MAX (ORC_MAX_LINE)
+/* DoS cap on the agent wait: in dir: mode one state read busy-polls at
+ * most AGENT_READ_TRIES * AGENT_READ_POLL_US = 5 s, and one session may
+ * perform up to max_turns * fleet such reads (max_turns=fleet=64 would
+ * be ~5.7 h).  The session deadline is that theoretical bound clamped to
+ * a hard wall-clock cap, so a wedged LLM can never pin the agent (and
+ * with it the engine command path) for hours. */
+#define AGENT_READ_TRIES 500
+#define AGENT_READ_POLL_US 10000
+#define AGENT_PER_READ_CAP_S ((double) AGENT_READ_TRIES * AGENT_READ_POLL_US / 1e6)
+#define AGENT_HARD_DEADLINE_S 60.0
+
+static double
+agent_now_s (void)
+{
+  struct timespec ts;
+
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (double) ts.tv_sec + (double) ts.tv_nsec * 1e-9;
+}
 
 /* Tool allowlist (docs/PROMPT-world-agent.md §3). */
 static const char *const agent_tools[] = {
@@ -539,11 +559,13 @@ agent_section (const char *text, size_t len, size_t *out_len)
  * dir: mode the LLM is a plain script (tests/llm-stub.sh) that answers
  * asynchronously, so poll (bounded, ~5 s) until the state text
  * differs from BASELINE; on timeout the last read is returned anyway
- * (identical replies are indistinguishable but still valid). */
+ * (identical replies are indistinguishable but still valid).  DEADLINE
+ * is the session wall-clock deadline: a single read never polls past
+ * it, so the whole session stays inside its total wait cap. */
 static long
 agent_read_state (struct orc_instio *io, struct orc_inst *inst,
                   const char *baseline, size_t baseline_len,
-                  char *state, size_t cap)
+                  double deadline, char *state, size_t cap)
 {
   long len;
 
@@ -554,7 +576,7 @@ agent_read_state (struct orc_instio *io, struct orc_inst *inst,
         state[len < (long) cap - 1 ? len : (long) cap - 1] = '\0';
       return len;
     }
-  for (int tries = 0; tries < 500; tries++)
+  for (int tries = 0; tries < AGENT_READ_TRIES; tries++)
     {
       len = orc_inst_read (inst, state, cap);
       if (len < 0)
@@ -563,7 +585,9 @@ agent_read_state (struct orc_instio *io, struct orc_inst *inst,
       if ((size_t) len != baseline_len
           || memcmp (state, baseline, baseline_len) != 0)
         return len;
-      usleep (10000);   /* 10 ms, like the REPL busy-wait in main.c */
+      if (agent_now_s () >= deadline)
+        break;              /* session cap reached: stop polling */
+      usleep (AGENT_READ_POLL_US);   /* 10 ms, like the REPL busy-wait */
     }
   return len;
 }
@@ -621,6 +645,7 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
   char raw[4200];
   int turns = 0;
   size_t trace_len = 0;
+  double deadline = 0.0;
   struct orc_run_row run_row;
 
   /* --- contract validation (frozen) --- */
@@ -660,6 +685,19 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
 
   trace[0] = '\0';
 
+  /* DoS cap: total wall-clock wait of the session = the theoretical
+   * max_turns * fleet * per-read cap, clamped to a hard 60 s ceiling.
+   * On expiry the session stops with state "timeout" and a clean JSON
+   * answer instead of polling for hours. */
+  {
+    double wait_cap = (double) max_turns * (double) fleet
+                      * AGENT_PER_READ_CAP_S;
+
+    if (wait_cap > AGENT_HARD_DEADLINE_S)
+      wait_cap = AGENT_HARD_DEADLINE_S;
+    deadline = agent_now_s () + wait_cap;
+  }
+
   for (turns = 1; turns <= (int) max_turns; turns++)
     {
       const char *aj;
@@ -670,6 +708,12 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
       struct scanner sc;
       char scratch[ORC_SCRATCH];
       int w;
+
+      if (agent_now_s () >= deadline)
+        {
+          state_str = "timeout";
+          break;
+        }
 
       /* (a) bounded prompt: preamble + goal + compact trace tail */
       w = snprintf (prompt, sizeof prompt,
@@ -689,6 +733,7 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
         static char baseline[ORC_INST_TEXT_MAX];
         int nvotes = 0;
         int winner = -1;
+        int timed_out = 0;
 
         winner_votes = 0;      /* reset per turn: the vote is per turn */
 
@@ -698,6 +743,11 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
             long flen;
             long blen = -1;
 
+            if (agent_now_s () >= deadline)
+              {
+                timed_out = 1;
+                break;
+              }
             if (orc_inst_begin (io, fi, &finst) < 0)
               continue;
             if (io->mode == 1)
@@ -712,7 +762,7 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
                 flen = agent_read_state (io, &finst,
                                          blen >= 0 ? baseline : NULL,
                                          blen >= 0 ? (size_t) blen : 0,
-                                         state, sizeof state);
+                                         deadline, state, sizeof state);
                 if (flen >= 0)
                   {
                     size_t faj_len = 0;
@@ -731,6 +781,12 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
                   }
               }
             orc_inst_end (&finst);
+          }
+
+        if (timed_out)
+          {
+            state_str = "timeout";
+            break;
           }
 
         /* (c) majority vote over the Agent: lines — exact match, tie
