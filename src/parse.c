@@ -98,10 +98,11 @@ orc_parse (const char *line, size_t len,
   sc.err = 0;
 
   skip_ws (&sc);
-  /* Syntaxe Scheme (S-expression R7RS) : une ligne qui commence par
-   * '(' est lue par le lecteur scheme (mêmes commandes, mêmes
-   * mots-clés avec '#:').  Retourne 0 si ce n'est pas du scheme. */
-  if (peek (&sc) == '(')
+  /* Syntaxe Scheme/Lisp (S-expression R7RS) : une ligne qui commence
+   * par '(' — ou par '\'' (forme quotée '(commande)) — est lue par le
+   * lecteur scheme (mêmes commandes, mêmes mots-clés avec '#:').
+   * Retourne 0 si ce n'est pas du scheme. */
+  if (peek (&sc) == '(' || peek (&sc) == '\'')
     {
       int r = orc_parse_scheme (line, len, scratch, scratch_cap, req);
       if (r != 0)

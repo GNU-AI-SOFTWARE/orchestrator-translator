@@ -170,8 +170,33 @@ s_value (struct ssc *sc)
   c = s_peek (sc);
   if (c == '\0')
     return v;
+  if (c == '\'')                              /* Lisp quote: 'x = (quote x) */
+    {
+      sc->pos++;
+      return s_value (sc);                    /* the quoted value as-is */
+    }
   if (c == '(')
     {
+      /* (quote v) as a VALUE evaluates to v (Lisp quote form). */
+      size_t save = sc->pos;
+      const char *q;
+
+      sc->pos++;
+      s_skip_ws (sc);
+      q = s_symbol (sc);
+      if (q != NULL && strcmp (q, "quote") == 0)
+        {
+          struct sval inner = s_value (sc);    /* (quote v) -> v */
+
+          s_skip_ws (sc);
+          if (s_next (sc) != ')')               /* ferme la liste quote */
+            {
+              v.kind = SVAL_NONE;
+              return v;
+            }
+          return inner;
+        }
+      sc->pos = save;
       v.kind = SVAL_LIST;
       return v;
     }
@@ -260,6 +285,17 @@ s_value (struct ssc *sc)
             }
         }
     }
+    /* Lisp booleans: t = true, nil = false (Common Lisp spelling). */
+    if (strcmp (tok, "t") == 0)
+      {
+        v.kind = SVAL_BOOL; v.boolean = 1;
+        return v;
+      }
+    if (strcmp (tok, "nil") == 0)
+      {
+        v.kind = SVAL_BOOL; v.boolean = 0;
+        return v;
+      }
     v.kind = SVAL_SYM; v.str = tok;
     return v;
   }
@@ -392,7 +428,7 @@ s_field (struct orc_request *req, const char *key, struct sval v,
       || req->command == ORC_CMD_FETCH_RUN)
     {
       int r = s_field_desc (req, key, v, sc, f);
-      if (r >= 0)
+      if (r != 1)                               /* 0 = traité, -1 = erreur */
         return r;
     }
 
@@ -616,6 +652,11 @@ orc_parse_scheme (const char *line, size_t len,
   sc.used = 0;
 
   s_skip_ws (&sc);
+  if (s_peek (&sc) == '\'')                     /* leading quote: '(status) */
+    {
+      sc.pos++;
+      s_skip_ws (&sc);
+    }
   if (s_peek (&sc) != '(')
     return 0;                                   /* pas une S-expression */
   sc.pos++;
@@ -625,6 +666,20 @@ orc_parse_scheme (const char *line, size_t len,
     {
       s_fail (req, ORC_INVALID_JSON, "(");
       return -1;
+    }
+
+  /* Lisp form (quote x): the quoted symbol IS the command, so that
+   * '(status) et (quote status) are accepted like (status). */
+  if (strcmp (cmd, "quote") == 0)
+    {
+      struct sval q = s_value (&sc);
+
+      if (q.kind != SVAL_SYM)
+        {
+          s_fail (req, ORC_INVALID_VALUE, "quote");
+          return -1;
+        }
+      cmd = q.str;
     }
 
   if (strcmp (cmd, "status") == 0)
