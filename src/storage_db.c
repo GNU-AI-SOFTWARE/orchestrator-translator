@@ -18,20 +18,116 @@
  * philosophy of the stack.
  */
 
+#ifndef _GNU_SOURCE
+# define _GNU_SOURCE 1        /* clock_gettime */
+#endif
+
 #include "storage_db.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* One instruction line is bounded by the /db contract; the
  * response is a tiny JSON line. */
 #define ORC_DB_LINE_MAX 4096
 #define ORC_DB_RESP_MAX 512
+
+/* Wall-clock deadline for ONE /db round trip (ms).  The translator
+ * is a local node or child, so a healthy answer is near-instant; a
+ * wedged one (or a response line carrying an embedded NUL, which
+ * used to wedge the line scan forever) must not pin the engine —
+ * storage writes run under the engine's eng.lock, so this deadline
+ * also bounds that lock hold.  On expiry the round trip fails as
+ * a transport error (ETIMEDOUT), never a hang. */
+#define ORC_DB_RT_TIMEOUT_MS 5000
+
+static long long
+db_now_ms (void)
+{
+  struct timespec ts;
+
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Remaining time until DEADLINE (ms), clamped to [0, tmo_max]. */
+static int
+db_remaining_ms (long long deadline)
+{
+  long long r = deadline - db_now_ms ();
+
+  return r < 0 ? 0 : (int) r;
+}
+
+/* Bounded full write of BUF to FD (non-blocking fd, poll between
+ * attempts).  Returns 0, or -1 with errno (ETIMEDOUT on deadline). */
+static int
+db_write_all (int fd, const char *buf, size_t len, long long deadline)
+{
+  size_t off = 0;
+
+  while (off < len)
+    {
+      struct pollfd pfd = { fd, POLLOUT, 0 };
+      int pr = poll (&pfd, 1, db_remaining_ms (deadline));
+
+      if (pr < 0)
+        {
+          if (errno == EINTR)
+            continue;
+          return -1;
+        }
+      if (pr == 0)
+        {
+          errno = ETIMEDOUT;
+          return -1;
+        }
+      {
+        ssize_t w = write (fd, buf + off, len - off);
+
+        if (w < 0)
+          {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+              continue;
+            return -1;
+          }
+        off += (size_t) w;
+      }
+    }
+  return 0;
+}
+
+/* Bounded poll for readability of FD.  Returns 1 when readable,
+ * 0 on deadline (errno ETIMEDOUT), -1 on poll error. */
+static int
+db_wait_readable (int fd, long long deadline)
+{
+  for (;;)
+    {
+      struct pollfd pfd = { fd, POLLIN, 0 };
+      int pr = poll (&pfd, 1, db_remaining_ms (deadline));
+
+      if (pr < 0)
+        {
+          if (errno == EINTR)
+            continue;
+          return -1;
+        }
+      if (pr == 0)
+        {
+          errno = ETIMEDOUT;
+          return 0;
+        }
+      return 1;
+    }
+}
 
 int
 orc_db_open (struct orc_db *db, const char *spec, const char *conninfo)
@@ -50,7 +146,10 @@ orc_db_open (struct orc_db *db, const char *spec, const char *conninfo)
       db->mode = 0;
       if (*path == '\0')
         path = "/db";
-      db->fd = open (path, O_RDWR);
+      /* O_NONBLOCK: every read/write is poll-bounded (see
+       * db_roundtrip), so a wedged translator can never block the
+       * engine on a single syscall. */
+      db->fd = open (path, O_RDWR | O_NONBLOCK);
       if (db->fd < 0)
         return -1;
       return 0;
@@ -110,6 +209,9 @@ orc_db_open (struct orc_db *db, const char *spec, const char *conninfo)
       db->pid = pid;
       db->in_fd = in_pipe[1];
       db->out_fd = out_pipe[0];
+      /* non-blocking: the round trip is poll-bounded */
+      fcntl (db->in_fd, F_SETFL, fcntl (db->in_fd, F_GETFL) | O_NONBLOCK);
+      fcntl (db->out_fd, F_SETFL, fcntl (db->out_fd, F_GETFL) | O_NONBLOCK);
       return 0;
     }
 
@@ -146,8 +248,14 @@ orc_db_close (struct orc_db *db)
 }
 
 /* Write one full line (newline added), then read one response
- * line.  Returns 0 with the response in RESP, or -1 with errno
- * (transport). */
+ * line.  Both halves are poll-bounded by a single wall-clock
+ * deadline (ORC_DB_RT_TIMEOUT_MS): a wedged /db must fail as a
+ * transport error, never hang the engine (storage calls run under
+ * the engine lock).  The response-line scan is bounded to the bytes
+ * actually read (memchr, not strchr): an embedded NUL in the line
+ * must not hide the newline — strchr stopped at the NUL and the
+ * loop kept reading forever.  Returns 0 with the response in RESP,
+ * or -1 with errno (transport). */
 static int
 db_roundtrip (struct orc_db *db, const char *line, char *resp,
               size_t resp_cap)
@@ -155,6 +263,7 @@ db_roundtrip (struct orc_db *db, const char *line, char *resp,
   size_t len = strlen (line);
   char wbuf[ORC_DB_LINE_MAX + 2];
   size_t total = 0;
+  long long deadline = db_now_ms () + ORC_DB_RT_TIMEOUT_MS;
 
   if (len + 1 > sizeof wbuf)
     {
@@ -167,33 +276,38 @@ db_roundtrip (struct orc_db *db, const char *line, char *resp,
 
   if (db->mode == 0)
     {
-      ssize_t w = write (db->fd, wbuf, len);
-
-      if (w != (ssize_t) len)
+      if (db_write_all (db->fd, wbuf, len, deadline) < 0)
         return -1;
       /* The write installed the response at cursor 0 of this
        * open: read it fully. */
       for (;;)
         {
-          ssize_t r = read (db->fd, resp + total, resp_cap - total);
+          ssize_t r;
+          int wr = db_wait_readable (db->fd, deadline);
 
-          if (r < 0)
-            return -1;
-          if (r == 0)
-            break;
-          total += (size_t) r;
+          if (wr <= 0)
+            return -1;              /* ETIMEDOUT or poll error */
           if (total >= resp_cap)
             {
               errno = EMSGSIZE;
               return -1;
             }
+          r = read (db->fd, resp + total, resp_cap - total);
+          if (r < 0)
+            {
+              if (errno == EINTR || errno == EAGAIN
+                  || errno == EWOULDBLOCK)
+                continue;
+              return -1;
+            }
+          if (r == 0)
+            break;
+          total += (size_t) r;
         }
     }
   else
     {
-      ssize_t w = write (db->in_fd, wbuf, len);
-
-      if (w != (ssize_t) len)
+      if (db_write_all (db->in_fd, wbuf, len, deadline) < 0)
         return -1;
       /* The child answers exactly one line per instruction.  Always
        * read at most resp_cap - 1 - total bytes: the NUL written at
@@ -203,15 +317,24 @@ db_roundtrip (struct orc_db *db, const char *line, char *resp,
       for (;;)
         {
           ssize_t r;
+          int wr;
 
           if (total >= resp_cap - 1)
             {
               errno = EMSGSIZE;
               return -1;
             }
+          wr = db_wait_readable (db->out_fd, deadline);
+          if (wr <= 0)
+            return -1;              /* ETIMEDOUT or poll error */
           r = read (db->out_fd, resp + total, resp_cap - 1 - total);
           if (r < 0)
-            return -1;
+            {
+              if (errno == EINTR || errno == EAGAIN
+                  || errno == EWOULDBLOCK)
+                continue;
+              return -1;
+            }
           if (r == 0)
             {
               errno = EPIPE;                 /* the child died */
@@ -220,7 +343,9 @@ db_roundtrip (struct orc_db *db, const char *line, char *resp,
           total += (size_t) r;
           resp[total] = '\0';
           {
-            char *nl = strchr (resp, '\n');
+            /* memchr over the bytes actually read: an embedded NUL
+             * cannot hide the newline from the scan. */
+            char *nl = memchr (resp, '\n', total);
 
             if (nl != NULL)
               {
@@ -232,9 +357,9 @@ db_roundtrip (struct orc_db *db, const char *line, char *resp,
     }
 
   resp[total] = '\0';
-  /* Trim a trailing newline in node mode. */
+  /* Trim the line at the first newline within the bytes read. */
   {
-    char *nl = strchr (resp, '\n');
+    char *nl = memchr (resp, '\n', total);
 
     if (nl != NULL)
       *nl = '\0';

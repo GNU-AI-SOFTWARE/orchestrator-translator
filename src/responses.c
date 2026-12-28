@@ -45,7 +45,9 @@ orc_response_invalid (char *buf, size_t cap,
   /* SECURITY: the detail is an input-derived key name and may contain
    * a quote — escape it so the response stays one valid JSON line.
    * The detail is bounded to 31 chars by set_detail, so 192 bytes
-   * cover the worst case (every char as \u00XX). */
+   * cover the worst case (every char as \u00XX).  Bytes that do not
+   * form a valid UTF-8 sequence are replaced by \uFFFD: echoing
+   * them raw would make the response line invalid UTF-8. */
   char esc[192];
   size_t n = 0;
 
@@ -61,8 +63,43 @@ orc_response_invalid (char *buf, size_t cap,
         default:
           if (c < 0x20)
             n += (size_t) snprintf (esc + n, sizeof esc - n, "\\u%04x", c);
-          else
+          else if (c < 0x80)
             esc[n++] = (char) c;
+          else
+            {
+              /* validate the UTF-8 sequence starting at p */
+              int sl = 0;
+
+              if (c >= 0xC2 && c <= 0xDF)
+                sl = (p[1] & 0xC0) == 0x80 ? 2 : 0;
+              else if (c == 0xE0)
+                sl = (p[1] >= 0xA0 && p[1] <= 0xBF
+                      && (p[2] & 0xC0) == 0x80) ? 3 : 0;
+              else if (c >= 0xE1 && c <= 0xEC)
+                sl = ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) ? 3 : 0;
+              else if (c == 0xED)
+                sl = (p[1] >= 0x80 && p[1] <= 0x9F
+                      && (p[2] & 0xC0) == 0x80) ? 3 : 0;
+              else if (c >= 0xEE && c <= 0xEF)
+                sl = ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) ? 3 : 0;
+              else if (c == 0xF0)
+                sl = (p[1] >= 0x90 && p[1] <= 0xBF && (p[2] & 0xC0) == 0x80
+                      && (p[3] & 0xC0) == 0x80) ? 4 : 0;
+              else if (c >= 0xF1 && c <= 0xF3)
+                sl = ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80
+                      && (p[3] & 0xC0) == 0x80) ? 4 : 0;
+              else if (c == 0xF4)
+                sl = (p[1] >= 0x80 && p[1] <= 0x8F && (p[2] & 0xC0) == 0x80
+                      && (p[3] & 0xC0) == 0x80) ? 4 : 0;
+              if (sl > 0)
+                {
+                  memcpy (esc + n, p, (size_t) sl);
+                  n += (size_t) sl;
+                  p += sl - 1;
+                }
+              else
+                n += (size_t) snprintf (esc + n, sizeof esc - n, "\\uFFFD");
+            }
           break;
         }
     }

@@ -15,16 +15,22 @@
  * buffers.
  */
 
+#ifndef _GNU_SOURCE
+# define _GNU_SOURCE 1        /* clock_gettime, usleep, kill */
+#endif
+
 #include "instio.h"
 #include "contract.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Read timeout on a /llm<N> node (ms).  A dead or wedged neuron
@@ -33,6 +39,53 @@
  * 2026-12-08): canary/scheduler reads hung with no timeout and every
  * later command queued behind them. */
 #define ORC_INST_READ_TIMEOUT_MS 30000
+
+/* Deadline for one settrans helper (mount/unmount/query) (ms).  The
+ * scale/autoscale path runs under the engine lock; a hung settrans
+ * must be killed, not waited on forever. */
+#define ORC_SETTRANS_TIMEOUT_MS 10000
+
+static long long
+instio_now_ms (void)
+{
+  struct timespec ts;
+
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* wait_bounded — waitpid(pid) with a wall-clock deadline: polls with
+ * WNOHANG, SIGKILLs the child on expiry.  Returns the wait status,
+ * or -1 with errno == ETIMEDOUT when the deadline fired. */
+static int
+wait_bounded (pid_t pid, int timeout_ms)
+{
+  long long deadline = instio_now_ms () + timeout_ms;
+
+  for (;;)
+    {
+      int status;
+      pid_t r = waitpid (pid, &status, WNOHANG);
+
+      if (r == pid)
+        return status;
+      if (r < 0)
+        {
+          if (errno == EINTR)
+            continue;
+          return -1;
+        }
+      if (instio_now_ms () >= deadline)
+        {
+          kill (pid, SIGKILL);
+          while (waitpid (pid, &status, 0) < 0 && errno == EINTR)
+            ;
+          errno = ETIMEDOUT;
+          return -1;
+        }
+      usleep (20000);
+    }
+}
 
 int
 orc_instio_open (struct orc_instio *io, const char *spec,
@@ -116,8 +169,9 @@ node_already_served (const char *path)
       execlp ("settrans", "settrans", path, (char *) NULL);
       _exit (127);
     }
-  int status;
-  if (waitpid (pid, &status, 0) < 0)
+  int status = wait_bounded (pid, ORC_SETTRANS_TIMEOUT_MS);
+
+  if (status < 0)
     return 0;
   /* settrans query exits 0 when a translator is active (EBUSY) */
   return WIFEXITED (status) && WEXITSTATUS (status) == 0;
@@ -152,7 +206,8 @@ mount_instance (struct orc_instio *io, const char *path)
               (char *) NULL);
       _exit (127);
     }
-  if (waitpid (pid, &status, 0) < 0)
+  status = wait_bounded (pid, ORC_SETTRANS_TIMEOUT_MS);
+  if (status < 0)
     return -1;
   if (!WIFEXITED (status) || WEXITSTATUS (status) != 0)
     {
@@ -170,8 +225,8 @@ mount_instance (struct orc_instio *io, const char *path)
           execlp ("settrans", "settrans", path, (char *) NULL);
           _exit (127);
         }
-      if (waitpid (pid, &status, 0) < 0 || !WIFEXITED (status)
-          || WEXITSTATUS (status) != 0)
+      status = wait_bounded (pid, ORC_SETTRANS_TIMEOUT_MS);
+      if (status < 0 || !WIFEXITED (status) || WEXITSTATUS (status) != 0)
         {
           errno = ENOENT;                   /* the mount failed */
           return -1;
@@ -187,7 +242,6 @@ static int
 unmount_instance (const char *path)
 {
   pid_t pid;
-  int status;
 
   pid = fork ();
   if (pid < 0)
@@ -197,7 +251,7 @@ unmount_instance (const char *path)
       execlp ("settrans", "settrans", "-fg", path, (char *) NULL);
       _exit (127);
     }
-  if (waitpid (pid, &status, 0) < 0)
+  if (wait_bounded (pid, ORC_SETTRANS_TIMEOUT_MS) < 0)
     return -1;
   return 0;
 }

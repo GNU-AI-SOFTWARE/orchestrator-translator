@@ -326,7 +326,8 @@ for m in /tmp/gnuai-pwned /tmp/gnuai-pwned2 /tmp/gnuai-pwned-trav /tmp/gnuai-pwn
 done
 
 # repeated #:topologies beyond ORC_MAX_TOPOLOGIES must be rejected (OOB write fix)
-check "$(python3 -c "print('(run ' + '#:topologies a '*4000 + ')')")" '{"invalid": "topologies"}'
+feed "topologies-overflow" "$(python3 -c "print('(run ' + '#:topologies a '*4000 + ')')")"
+[ "$RC" -lt 128 ] && printf '%s' "$OUT" | grep -q '{"invalid": "topologies"}' || fail "topologies-overflow: got rc=$RC out=$OUT"
 
 if [ "$FAIL" = 0 ]; then
     say "test_security2: OK"

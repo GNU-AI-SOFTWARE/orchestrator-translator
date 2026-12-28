@@ -61,11 +61,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <string.h>
 #include <unistd.h>
@@ -152,6 +155,29 @@ static struct
  * parse arena must not be shared between them. */
 static _Thread_local char eng_scratch[ORC_SCRATCH];
 
+/* Monotonic clock in ms — deadlines for the bounded I/O below. */
+static long long
+orch_now_ms (void)
+{
+  struct timespec ts;
+
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* DoS caps on the synchronous command path.  Commands like shard /
+ * conversation / fetch run under eng.lock across node I/O; a wedged
+ * node, mount or /db must never pin every other command.  Each
+ * command gets a hard wall-clock cap: on expiry it answers with a
+ * clean "timeout" JSON line instead of holding the lock for the
+ * unbounded I/O (a shard pass over wedged nodes is 30 s per shard
+ * per read timeout, times the shard count). */
+#define ORC_CMD_WALL_CAP_MS 60000      /* shard / conversation command */
+/* Bounded I/O inside fetch_url: the settrans helpers and the
+ * /page/status|content reads (httpfs) each get their own deadline. */
+#define ORC_FETCH_CMD_TIMEOUT_MS 10000  /* one settrans helper */
+#define ORC_FETCH_IO_TIMEOUT_MS 5000    /* one /page file read */
+
 /* io field accessors — every touch of eng.io goes through io_lock so
  * the run worker (which holds io_lock across orc_scheduler_run) never
  * races a command thread.  Callers may already hold eng.lock; the
@@ -181,11 +207,47 @@ io_inst_begin (int id, struct orc_inst *inst)
   return rc;
 }
 
+/* utf8_seq_len — length (1..4) of the valid UTF-8 sequence starting
+ * at P, or 0 when P does not start one (invalid lead byte, bad
+ * continuation, overlong form, surrogate, > U+10FFFF).  Reads never
+ * go past the NUL terminator: every continuation check short-circuits
+ * on the NUL. */
+static int
+utf8_seq_len (const unsigned char *p)
+{
+  unsigned char c = p[0];
+
+  if (c < 0x80)
+    return 1;
+  if (c >= 0xC2 && c <= 0xDF)
+    return (p[1] & 0xC0) == 0x80 ? 2 : 0;
+  if (c == 0xE0)
+    return (p[1] >= 0xA0 && p[1] <= 0xBF && (p[2] & 0xC0) == 0x80) ? 3 : 0;
+  if (c >= 0xE1 && c <= 0xEC)
+    return ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) ? 3 : 0;
+  if (c == 0xED)                       /* exclude surrogates U+D800..DFFF */
+    return (p[1] >= 0x80 && p[1] <= 0x9F && (p[2] & 0xC0) == 0x80) ? 3 : 0;
+  if (c >= 0xEE && c <= 0xEF)
+    return ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) ? 3 : 0;
+  if (c == 0xF0)
+    return (p[1] >= 0x90 && p[1] <= 0xBF && (p[2] & 0xC0) == 0x80
+            && (p[3] & 0xC0) == 0x80) ? 4 : 0;
+  if (c >= 0xF1 && c <= 0xF3)
+    return ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80
+            && (p[3] & 0xC0) == 0x80) ? 4 : 0;
+  if (c == 0xF4)                       /* exclude > U+10FFFF */
+    return (p[1] >= 0x80 && p[1] <= 0x8F && (p[2] & 0xC0) == 0x80
+            && (p[3] & 0xC0) == 0x80) ? 4 : 0;
+  return 0;
+}
+
 /* Escape IN into OUT as the body of a JSON string (no surrounding
  * quotes), bounded by CAP and always NUL-terminated.  Topologies are
  * free-form strings from the task descriptor: emitting them raw in
  * the status JSON would break the line as soon as one contains a
- * quote.  ORC_MAX_TOPOLOGY * 6 + 1 covers the worst case. */
+ * quote.  ORC_MAX_TOPOLOGY * 6 + 1 covers the worst case.  Bytes that
+ * do not form a valid UTF-8 sequence become \uFFFD — the response
+ * line must stay valid UTF-8 JSON. */
 static void
 json_escape (const char *in, char *out, size_t cap)
 {
@@ -207,9 +269,50 @@ json_escape (const char *in, char *out, size_t cap)
           if (c < 0x20)
             n += (size_t) snprintf (out + n, cap - n, "\\u%04x", c);
           else
-            out[n++] = (char) c;
+            {
+              int sl = utf8_seq_len (p);
+
+              if (sl > 0)
+                {
+                  memcpy (out + n, p, (size_t) sl);
+                  n += (size_t) sl;
+                  p += sl - 1;
+                }
+              else
+                n += (size_t) snprintf (out + n, cap - n, "\\uFFFD");
+            }
           break;
         }
+    }
+  out[n] = '\0';
+}
+
+/* utf8_sanitize_into — copy IN to OUT replacing every byte that does
+ * not begin a valid UTF-8 sequence with the escaped U+FFFD, bounded by
+ * CAP and NUL-terminated.  Used where an already-JSON fragment (a
+ * /db row body) is embedded verbatim: the structure is kept, only
+ * invalid UTF-8 is repaired, so the response line stays valid
+ * UTF-8 JSON even when /db answers with hostile bytes. */
+static void
+utf8_sanitize_into (const char *in, char *out, size_t cap)
+{
+  size_t n = 0;
+
+  for (const unsigned char *p = (const unsigned char *) in;
+       *p != '\0' && n + 7 < cap; p++)
+    {
+      int sl = utf8_seq_len (p);
+
+      if (sl > 0)
+        {
+          if (n + (size_t) sl + 1 >= cap)
+            break;
+          memcpy (out + n, p, (size_t) sl);
+          n += (size_t) sl;
+          p += sl - 1;
+        }
+      else
+        n += (size_t) snprintf (out + n, cap - n, "\\uFFFD");
     }
   out[n] = '\0';
 }
@@ -508,7 +611,7 @@ run_worker (void *arg)
    * cancel_check reads the cancel fields with atomic loads, so the
    * scheduler pass stays safe without the lock. */
   int sched_rc = orc_scheduler_run (&eng.io, eng.storage, &desc, run_id,
-                                    &sched, cancel_check, NULL);
+                                    &sched, cancel_check, NULL, 0);
   if (sched_rc < 0)
     {
       pthread_mutex_lock (&eng.lock);
@@ -792,21 +895,99 @@ find_httpfs (void)
 }
 
 /* read_small_file — whole content of PATH into BUF; returns the
- * length, or -1. */
+ * length, or -1.  O_NONBLOCK + poll with a wall-clock deadline: a
+ * wedged httpfs (e.g. /page/status left as a writer-less FIFO, so
+ * the blocking open/read never returns) must fail as a transport
+ * error, not pin the engine — do_fetch runs under eng.lock. */
 static long
 read_small_file (const char *path, char *buf, size_t cap)
 {
-  int fd = open (path, O_RDONLY);
-  ssize_t r;
+  long long deadline = orch_now_ms () + ORC_FETCH_IO_TIMEOUT_MS;
+  int fd = open (path, O_RDONLY | O_NONBLOCK);
+  size_t total = 0;
 
   if (fd < 0)
     return -1;
-  r = read (fd, buf, cap - 1);
+  for (;;)
+    {
+      struct pollfd pfd = { fd, POLLIN, 0 };
+      long long rem = deadline - orch_now_ms ();
+      int pr = poll (&pfd, 1, rem < 0 ? 0 : (int) rem);
+      ssize_t r;
+
+      if (pr < 0)
+        {
+          if (errno == EINTR)
+            continue;
+          close (fd);
+          return -1;
+        }
+      if (pr == 0)
+        {
+          close (fd);
+          errno = ETIMEDOUT;
+          return -1;
+        }
+      if (total >= cap - 1)
+        break;
+      r = read (fd, buf + total, cap - 1 - total);
+      if (r < 0)
+        {
+          if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+            continue;
+          close (fd);
+          return -1;
+        }
+      if (r == 0)
+        break;
+      total += (size_t) r;
+    }
   close (fd);
-  if (r < 0)
+  buf[total] = '\0';
+  return (long) total;
+}
+
+/* system_bounded — like system(3) but with a wall-clock deadline:
+ * fork + sh -c, waitpid(WNOHANG) polling, SIGKILL on expiry.  A
+ * hung helper (settrans waiting on a wedged translator) must not
+ * block the command thread forever.  Returns the exit status, or
+ * -1 with errno == ETIMEDOUT when the deadline fired. */
+static int
+system_bounded (const char *cmd, int timeout_ms)
+{
+  long long deadline = orch_now_ms () + timeout_ms;
+  pid_t pid = fork ();
+
+  if (pid < 0)
     return -1;
-  buf[r] = '\0';
-  return (long) r;
+  if (pid == 0)
+    {
+      execlp ("sh", "sh", "-c", cmd, (char *) NULL);
+      _exit (127);
+    }
+  for (;;)
+    {
+      int status;
+      pid_t r = waitpid (pid, &status, WNOHANG);
+
+      if (r == pid)
+        return WIFEXITED (status) ? WEXITSTATUS (status) : 128;
+      if (r < 0)
+        {
+          if (errno == EINTR)
+            continue;
+          return -1;
+        }
+      if (orch_now_ms () >= deadline)
+        {
+          kill (pid, SIGKILL);
+          while (waitpid (pid, &status, 0) < 0 && errno == EINTR)
+            ;
+          errno = ETIMEDOUT;
+          return -1;
+        }
+      usleep (20000);
+    }
 }
 
 /* fetch_url — mount httpfs on FETCH_MOUNT for URL, read the HTTP
@@ -832,13 +1013,19 @@ fetch_url (const char *url, long *status, long long *id, size_t *blen,
             "rm -rf " FETCH_MOUNT " 2>/dev/null; "
             "touch " FETCH_MOUNT "; "
             "settrans -a " FETCH_MOUNT " %s %s 2>/dev/null", b, q);
-  if (system (cmd) != 0)
+  /* SECURITY/DoS: every helper and every /page read below is
+   * deadline-bounded — a blackholed URL (httpfs never answers, or
+   * /page/status is left as a writer-less FIFO) must fail as a
+   * transport error, not hold eng.lock forever (do_fetch runs under
+   * it). */
+  if (system_bounded (cmd, ORC_FETCH_CMD_TIMEOUT_MS) != 0)
     return -1;
 
   slen = read_small_file (FETCH_MOUNT "/status", stbuf, sizeof stbuf);
   if (slen <= 0)
     {
-      system ("settrans -g " FETCH_MOUNT " 2>/dev/null");
+      system_bounded ("settrans -g " FETCH_MOUNT " 2>/dev/null",
+                      ORC_FETCH_CMD_TIMEOUT_MS);
       errno = EIO;
       return -1;
     }
@@ -867,14 +1054,16 @@ fetch_url (const char *url, long *status, long long *id, size_t *blen,
 
     if (st == ORC_ST_TRANSPORT)
       {
-        system ("settrans -g " FETCH_MOUNT " 2>/dev/null");
+        system_bounded ("settrans -g " FETCH_MOUNT " 2>/dev/null",
+                        ORC_FETCH_CMD_TIMEOUT_MS);
         errno = EIO;
         return -1;
       }
   }
 
   *nvec = orc_tokenize (body, *blen, vec, ORC_MAX_INPUT);
-  system ("settrans -g " FETCH_MOUNT " 2>/dev/null");
+  system_bounded ("settrans -g " FETCH_MOUNT " 2>/dev/null",
+                  ORC_FETCH_CMD_TIMEOUT_MS);
   return 0;
 }
 
@@ -1531,10 +1720,16 @@ do_history (void)
   len = (size_t) w;
   for (int t = 0; t < ntops; t++)
     {
+      /* SECURITY: the topology comes from a /db row (hostile bytes
+       * possible) — escape + UTF-8-sanitize it or the line breaks /
+       * becomes invalid UTF-8. */
+      char esc[(ORC_MAX_TOPOLOGY + 1) * 6 + 1];
+
+      json_escape (tops[t].topology, esc, sizeof esc);
       w = snprintf (eng.slot + len, sizeof eng.slot - len,
                     "%s{\"topology\": \"%s\", \"total\": %ld, "
                     "\"ok\": %ld, \"failed\": %ld}",
-                    t > 0 ? "," : "", tops[t].topology, tops[t].total,
+                    t > 0 ? "," : "", esc, tops[t].total,
                     tops[t].ok, tops[t].total - tops[t].ok);
       if (w < 0 || (size_t) w >= sizeof eng.slot - len)
         break;
@@ -1697,7 +1892,7 @@ do_replay (long long run_id)
   memset (&sched, 0, sizeof sched);
   pthread_mutex_lock (&eng.io_lock);
   int replay_rc = orc_scheduler_run (&eng.io, eng.storage, &req2.desc, new_id,
-                                     &sched, NULL, NULL);
+                                     &sched, NULL, NULL, 0);
   pthread_mutex_unlock (&eng.io_lock);
   if (replay_rc < 0
       || orc_aggregate (req2.desc.aggregate, &sched, &agg) < 0)
@@ -1936,14 +2131,24 @@ do_watch (void)
     truncate_json_elems (runs, budget / 2);
   }
 
-  w = snprintf (eng.slot, sizeof eng.slot,
-                "{\"command\": \"watch\", \"run\": %s, "
-                "\"autolearn\": {\"enabled\": %s, \"threshold\": %.3f, "
-                "\"archived\": %lld}, "
-                "\"incidents\": [%s], \"runs\": [%s]}",
-                cur, eng.autolearn ? "true" : "false",
-                eng.autolearn_threshold, eng.autolearn_count, inc, runs);
-  eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
+  /* SECURITY: the incident/run row bodies come from /db and are
+   * embedded as raw JSON — repair invalid UTF-8 bytes (U+FFFD) so the
+   * response line stays valid UTF-8 even when /db answers with
+   * hostile bytes.  Static: do_watch runs under eng.lock. */
+  {
+    static char inc_s[8192 * 6], runs_s[8192 * 6];
+
+    utf8_sanitize_into (inc, inc_s, sizeof inc_s);
+    utf8_sanitize_into (runs, runs_s, sizeof runs_s);
+    w = snprintf (eng.slot, sizeof eng.slot,
+                  "{\"command\": \"watch\", \"run\": %s, "
+                  "\"autolearn\": {\"enabled\": %s, \"threshold\": %.3f, "
+                  "\"archived\": %lld}, "
+                  "\"incidents\": [%s], \"runs\": [%s]}",
+                  cur, eng.autolearn ? "true" : "false",
+                  eng.autolearn_threshold, eng.autolearn_count, inc_s, runs_s);
+    eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
+  }
 }
 
 /* do_metrics — phase E5: Prometheus-style counters built from the
@@ -2128,6 +2333,9 @@ do_shard_llm (const struct orc_request *req)
   long len;
   int w;
   size_t off;
+  /* DoS cap: same as do_shard — the sharded decode runs under
+   * eng.lock; expire to a clean timeout JSON on wedged nodes. */
+  long long cmd_deadline = orch_now_ms () + ORC_CMD_WALL_CAP_MS;
 
   if (!req->has_model)
     {
@@ -2168,6 +2376,8 @@ do_shard_llm (const struct orc_request *req)
       unsigned hi = (unsigned) (((i + 1) * ORC_LLM_BLOCKS) / nshards) - 1;
       struct orc_inst inst;
 
+      if (orch_now_ms () >= cmd_deadline)
+        goto timed_out;
       if (io_inst_begin ((int) i + 1, &inst) < 0)
         goto bad_instances;
       snprintf (cmd, sizeof cmd, "llm load %s", req->model);
@@ -2200,6 +2410,8 @@ do_shard_llm (const struct orc_request *req)
 
     while (pos < n_ids + (int) ORC_LLM_MAX_NEW)
       {
+        if (orch_now_ms () >= cmd_deadline)
+          goto timed_out;
         for (long long i = 0; i < nshards; i++)
           {
             struct orc_inst inst;
@@ -2339,6 +2551,13 @@ bad_instances:
   slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
                                    ORC_INVALID_VALUE, "instances"));
   return;
+timed_out:
+  w = snprintf (eng.slot, sizeof eng.slot,
+                "{\"command\": \"shard\", \"format\": \"llm\", "
+                "\"state\": \"timeout\", \"shards\": %lld}",
+                nshards);
+  eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot ? (size_t) w : 0;
+  return;
 too_long:
   slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
                                    ORC_INVALID_TOOLONG, "shard"));
@@ -2367,6 +2586,10 @@ do_shard (const struct orc_request *req)
   long long nshards;
   int fd, w, layer_lo;
   size_t off;
+  /* DoS cap: sharded forward runs under eng.lock; each shard's node
+   * read is bounded (30 s timeout) but nshards of them under the lock
+   * is unbounded in aggregate.  Expire to a clean timeout JSON. */
+  long long cmd_deadline = orch_now_ms () + ORC_CMD_WALL_CAP_MS;
 
   if (!req->has_model || !req->has_shards || req->desc.n_input <= 0)
     {
@@ -2476,6 +2699,16 @@ do_shard (const struct orc_request *req)
       char input_line[ORC_MAX_INPUT * 16 + 2];
       long len;
 
+      if (orch_now_ms () >= cmd_deadline)
+        {
+          w = snprintf (eng.slot, sizeof eng.slot,
+                        "{\"command\": \"shard\", \"state\": \"timeout\", "
+                        "\"shards_done\": %lld, \"shards\": %lld}",
+                        i, nshards);
+          eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
+                         ? (size_t) w : 0;
+          return;
+        }
       if (io_inst_begin ((int) i + 1, &inst) < 0)
         {
           slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
@@ -2615,6 +2848,11 @@ do_conversation (const struct orc_request *req)
   int n_cur;
   size_t off = 0;
   int w;
+  /* DoS cap: the whole command runs under eng.lock across node I/O;
+   * a wedged fleet must not pin it for the unbounded per-instance
+   * read timeouts (30 s x instances x rounds).  On expiry the
+   * command answers a clean "timeout" JSON line. */
+  long long cmd_deadline = orch_now_ms () + ORC_CMD_WALL_CAP_MS;
 
   if (desc.auto_topologies)
     resolve_auto_topologies (&desc);
@@ -2635,6 +2873,17 @@ do_conversation (const struct orc_request *req)
     {
       long long run_id = 0;
 
+      if (orch_now_ms () >= cmd_deadline)
+        {
+          w = snprintf (eng.slot, sizeof eng.slot,
+                        "{\"command\": \"conversation\", \"state\": \"timeout\","
+                        " \"rounds_done\": %lld, \"rounds\": %lld, "
+                        "\"run_id\": %lld}",
+                        r, rounds, first_run);
+          eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
+                         ? (size_t) w : 0;
+          return;
+        }
       desc.n_input = n_cur;
       memcpy (desc.input, cur, sizeof cur);
       run_row.descriptor = desc.raw;
@@ -2651,8 +2900,19 @@ do_conversation (const struct orc_request *req)
 
       pthread_mutex_lock (&eng.io_lock);
       int conv_rc = orc_scheduler_run (&eng.io, eng.storage, &desc, run_id,
-                                       &sched, NULL, NULL);
+                                       &sched, NULL, NULL, cmd_deadline);
       pthread_mutex_unlock (&eng.io_lock);
+      if (sched.timed_out || orch_now_ms () >= cmd_deadline)
+        {
+          w = snprintf (eng.slot, sizeof eng.slot,
+                        "{\"command\": \"conversation\", \"state\": \"timeout\","
+                        " \"rounds_done\": %lld, \"rounds\": %lld, "
+                        "\"run_id\": %lld}",
+                        r, rounds, run_id);
+          eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
+                         ? (size_t) w : 0;
+          return;
+        }
       if (conv_rc < 0
           || orc_aggregate (desc.aggregate, &sched, &agg) < 0)
         {
@@ -2870,7 +3130,7 @@ do_canary (const struct orc_request *req)
   row.aggregate_strategy = req->desc.aggregate;
   pthread_mutex_lock (&eng.io_lock);
   int canary_rc = orc_scheduler_run (&eng.io, eng.storage, &req->desc, base_id,
-                                     &sched, NULL, NULL);
+                                     &sched, NULL, NULL, 0);
   pthread_mutex_unlock (&eng.io_lock);
   if (orc_storage_write_run (eng.storage, &row, &base_id) != ORC_ST_OK
       || canary_rc < 0

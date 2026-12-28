@@ -429,18 +429,30 @@ agent_exec_tool (struct orc_instio *io, struct orc_storage *st,
           if (r < 0)
             r = 0;
           {
-            int h = snprintf (res, res_cap,
-                              "{\"ok\": true, \"url\": \"%s\", "
-                              "\"bytes\": %zd, \"content\": \"", url, r);
+            /* SECURITY: the header embeds the url (up to 1023
+             * bytes), so header + content + closing can exceed
+             * RES_CAP — the old code memmove'd BEFORE the bounds
+             * check and wrote ~1 KiB past toolres[65536] (ASAN:
+             * global-buffer-overflow).  Clamp the content length
+             * against a safe header bound BEFORE any copy. */
+            size_t hmax = strlen (url) + 80;
 
-            if (h < 0 || (size_t) h >= res_cap)
-              return -1;
-            memmove (res + h, res + 64, (size_t) r);
-            h += (int) r;
-            if ((size_t) h + 3 > res_cap)
-              return -1;
-            memcpy (res + h, "\"}", 2);
-            res[h + 2] = '\0';
+            if ((size_t) r > res_cap - 64 - hmax - 3)
+              r = (ssize_t) (res_cap - 64 - hmax - 3);
+            {
+              int h = snprintf (res, res_cap,
+                                "{\"ok\": true, \"url\": \"%s\", "
+                                "\"bytes\": %zd, \"content\": \"", url, r);
+
+              if (h < 0 || (size_t) h >= res_cap)
+                return -1;
+              if ((size_t) h + (size_t) r + 3 > res_cap)
+                return -1;
+              memmove (res + h, res + 64, (size_t) r);
+              h += (int) r;
+              memcpy (res + h, "\"}", 2);
+              res[h + 2] = '\0';
+            }
           }
           return 0;
         }
@@ -500,7 +512,13 @@ agent_exec_tool (struct orc_instio *io, struct orc_storage *st,
           return -1;
         }
       {
-        int fd = open (node, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        /* SECURITY: O_NOFOLLOW — a symlink at NODE (even inside
+         * /tmp/gnuai-agent/) must never be followed: without it
+         * open(2) writes THROUGH the link to an arbitrary target
+         * (verified: symlink -> /etc/... escape).  With O_NOFOLLOW
+         * the open fails with ELOOP and the tool refuses. */
+        int fd = open (node, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
+                      0600);
 
         if (fd < 0)
           {
@@ -592,9 +610,45 @@ agent_read_state (struct orc_instio *io, struct orc_inst *inst,
   return len;
 }
 
+/* utf8_seq_len — length (2..4) of the valid UTF-8 sequence starting
+ * at P, or 0 when P does not start one (invalid lead byte, bad
+ * continuation, overlong form, surrogate, > U+10FFFF).  JSON output
+ * must be valid UTF-8, so invalid bytes are never echoed raw. */
+static int
+utf8_seq_len (const unsigned char *p)
+{
+  unsigned char c = p[0];
+
+  if (c < 0x80)
+    return 1;
+  if (c >= 0xC2 && c <= 0xDF)
+    return (p[1] & 0xC0) == 0x80 ? 2 : 0;
+  if (c == 0xE0)
+    return (p[1] >= 0xA0 && p[1] <= 0xBF && (p[2] & 0xC0) == 0x80) ? 3 : 0;
+  if (c >= 0xE1 && c <= 0xEC)
+    return ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) ? 3 : 0;
+  if (c == 0xED)                       /* exclude surrogates U+D800..DFFF */
+    return (p[1] >= 0x80 && p[1] <= 0x9F && (p[2] & 0xC0) == 0x80) ? 3 : 0;
+  if (c >= 0xEE && c <= 0xEF)
+    return ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) ? 3 : 0;
+  if (c == 0xF0)
+    return (p[1] >= 0x90 && p[1] <= 0xBF && (p[2] & 0xC0) == 0x80
+            && (p[3] & 0xC0) == 0x80) ? 4 : 0;
+  if (c >= 0xF1 && c <= 0xF3)
+    return ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80
+            && (p[3] & 0xC0) == 0x80) ? 4 : 0;
+  if (c == 0xF4)                       /* exclude > U+10FFFF */
+    return (p[1] >= 0x80 && p[1] <= 0x8F && (p[2] & 0xC0) == 0x80
+            && (p[3] & 0xC0) == 0x80) ? 4 : 0;
+  return 0;
+}
+
 /* agent_json_escape — IN into OUT as the body of a JSON string,
  * bounded by CAP and always NUL-terminated (same rules as the
- * engine's json_escape; kept local so agent.c stays self-contained). */
+ * engine's json_escape; kept local so agent.c stays self-contained).
+ * SECURITY: bytes that do not form a valid UTF-8 sequence are
+ * replaced by U+FFFD (escaped) — echoing them raw would make the
+ * response line invalid UTF-8/JSON. */
 static void
 agent_json_escape (const char *in, char *out, size_t cap)
 {
@@ -615,8 +669,21 @@ agent_json_escape (const char *in, char *out, size_t cap)
         default:
           if (c < 0x20)
             n += (size_t) snprintf (out + n, cap - n, "\\u%04x", c);
-          else
+          else if (c < 0x80)
             out[n++] = (char) c;
+          else
+            {
+              int sl = utf8_seq_len (p);
+
+              if (sl > 0 && n + (size_t) sl + 1 < cap)
+                {
+                  memcpy (out + n, p, (size_t) sl);
+                  n += (size_t) sl;
+                  p += sl - 1;
+                }
+              else
+                n += (size_t) snprintf (out + n, cap - n, "\\uFFFD");
+            }
           break;
         }
     }

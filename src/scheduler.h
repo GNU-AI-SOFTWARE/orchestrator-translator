@@ -35,6 +35,7 @@ struct orc_sched_result
     int n;                           /* instances attempted */
     int n_ok;                        /* instances with an output */
     bool cancelled;                  /* phase 4.2: cancel_cb fired mid-run */
+    bool timed_out;                  /* wall-clock deadline fired mid-run */
     struct orc_inst_out inst[ORC_MAX_INSTANCES];
   };
 
@@ -48,6 +49,13 @@ struct orc_sched_result
  * instances are marked cancelled and the run stops early with
  * res->cancelled set.  NULL disables cancellation (replay path).
  *
+ * DEADLINE_MS is a wall-clock cap in milliseconds (monotonic, 0 =
+ * none): polled before each instance attempt, so a wedged fleet
+ * cannot stall the caller beyond it; the remaining instances are
+ * then marked not-ok and res->timed_out is set.  Callers that
+ * hold the engine lock (conversation) pass a cap; the run worker and
+ * replay pass 0.
+ *
  * Returns 0, or -1 with errno == EIO when the transport layer
  * failed (an instance node unreachable, or /db unreachable) —
  * only the transport fails as a POSIX error (SPEC.md section 7). */
@@ -55,6 +63,7 @@ int orc_scheduler_run (struct orc_instio *io, struct orc_storage *st,
                         const struct orc_descriptor *desc,
                         long long run_id,
                         struct orc_sched_result *res,
-                        bool (*cancel_cb) (void *ctx), void *ctx);
+                        bool (*cancel_cb) (void *ctx), void *ctx,
+                        long long deadline_ms);
 
 #endif /* ORC_SCHEDULER_H */

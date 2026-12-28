@@ -13,13 +13,27 @@
  * 5, phase 2 generalizes this to mid-run losses).
  */
 
+#ifndef _GNU_SOURCE
+# define _GNU_SOURCE 1        /* clock_gettime */
+#endif
+
 #include "scheduler.h"
 
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "neuron.h"
+
+static long long
+sched_now_ms (void)
+{
+  struct timespec ts;
+
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 /* One attempt at collecting the output of instance ID: mount or
  * open, write topology, write input, read the state text.  Returns
@@ -58,7 +72,8 @@ int
 orc_scheduler_run (struct orc_instio *io, struct orc_storage *st,
                    const struct orc_descriptor *desc,
                    long long run_id, struct orc_sched_result *res,
-                   bool (*cancel_cb) (void *ctx), void *ctx)
+                   bool (*cancel_cb) (void *ctx), void *ctx,
+                   long long deadline_ms)
 {
   char input_line[ORC_MAX_INPUT * 16 + 2];
   char text[ORC_INST_TEXT_MAX];
@@ -104,6 +119,22 @@ orc_scheduler_run (struct orc_instio *io, struct orc_storage *st,
       if (cancel_cb != NULL && cancel_cb (ctx))
         {
           res->cancelled = true;
+          for (int j = i; j < desc->instances; j++)
+            {
+              res->inst[j].cancelled = true;
+              res->inst[j].ok = false;
+              strcpy (res->inst[j].topology,
+                      desc->topologies[j % desc->n_topologies]);
+            }
+          break;
+        }
+
+      /* Wall-clock deadline (DoS cap): polled between instances so a
+       * wedged fleet stalls the caller at most until the deadline —
+       * essential when the caller holds the engine lock. */
+      if (deadline_ms > 0 && sched_now_ms () >= deadline_ms)
+        {
+          res->timed_out = true;
           for (int j = i; j < desc->instances; j++)
             {
               res->inst[j].cancelled = true;
