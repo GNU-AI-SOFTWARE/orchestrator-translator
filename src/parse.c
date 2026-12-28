@@ -33,6 +33,7 @@
  */
 #include "contract.h"
 #include "contract_internal.h"
+#include "scheme.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -95,6 +96,17 @@ orc_parse (const char *line, size_t len,
   sc.scratch_cap = scratch_cap;
   sc.scratch_len = 0;
   sc.err = 0;
+
+  skip_ws (&sc);
+  /* Syntaxe Scheme (S-expression R7RS) : une ligne qui commence par
+   * '(' est lue par le lecteur scheme (mêmes commandes, mêmes
+   * mots-clés avec '#:').  Retourne 0 si ce n'est pas du scheme. */
+  if (peek (&sc) == '(')
+    {
+      int r = orc_parse_scheme (line, len, scratch, scratch_cap, req);
+      if (r != 0)
+        return;                     /* 1 = parsé, -1 = invalid rempli */
+    }
 
   skip_ws (&sc);
   if (peek (&sc) != '{')
@@ -202,6 +214,8 @@ orc_parse (const char *line, size_t len,
             req->command = ORC_CMD_AUTOSCALE;
           else if (strcmp (c, "canary") == 0)
             req->command = ORC_CMD_CANARY;
+          else if (strcmp (c, "spec") == 0)
+            req->command = ORC_CMD_SPEC;
           else
             {
               req->invalid = ORC_INVALID_VALUE;
@@ -698,6 +712,30 @@ orc_parse (const char *line, size_t len,
               }
           }
         }
+      else if (strcmp (keybuf, "name") == 0)
+        {
+          /* spec: {"command": "spec", "name": "r7rs"} — the name may
+           * be validated only once the command is known (key order
+           * is free), so just store it here. */
+          const char *v;
+          size_t vlen = 0;
+
+          v = parse_string (&sc, &vlen);
+          if (v == NULL)
+            {
+              req->invalid = ORC_INVALID_JSON;
+              return;
+            }
+          if (vlen == 0 || vlen >= sizeof req->spec_name)
+            {
+              req->invalid = ORC_INVALID_VALUE;
+              set_detail (req, "name");
+              return;
+            }
+          memcpy (req->spec_name, v, vlen);
+          req->spec_name[vlen] = '\0';
+          req->has_spec_name = true;
+        }
       else if (strcmp (keybuf, "instances") == 0
                || strcmp (keybuf, "topologies") == 0
                || strcmp (keybuf, "input") == 0
@@ -833,6 +871,24 @@ orc_parse (const char *line, size_t len,
           req->command = ORC_CMD_INVALID;
           req->invalid = ORC_INVALID_FIELD;
           set_detail (req, req->has_model ? "run" : "model");
+          return;
+        }
+      if (req->command == ORC_CMD_SPEC)
+        {
+          if (!req->has_spec_name)
+            {
+              req->command = ORC_CMD_INVALID;
+              req->invalid = ORC_INVALID_FIELD;
+              set_detail (req, "name");
+              return;
+            }
+        }
+      else if (req->has_spec_name)
+        {
+          /* "name" is only meaningful for the spec command. */
+          req->command = ORC_CMD_INVALID;
+          req->invalid = ORC_INVALID_KEY;
+          set_detail (req, "name");
           return;
         }
       return;                       /* STATUS/RESULT/FETCH/REPLAY/HISTORY */

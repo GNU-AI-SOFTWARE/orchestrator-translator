@@ -54,6 +54,7 @@
 #endif
 
 #include "orchestrate.h"
+#include "spec_data.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -916,6 +917,31 @@ do_fetch_run (const struct orc_request *req)
    * object — the vector is reproducible from the archived content. */
   rc = submit_run (&desc);
   return rc;
+}
+
+/* do_spec — {"command":"spec","name":"r7rs"}: answer with the embedded
+ * reference standard (version de developpement) that documents ALL
+ * the features of the language, e.g. R7RS for Scheme with the 75
+ * SRFI and the books of https://docs.scheme.org/.  The response body
+ * is the generated table of src/spec_data.c (from docs/standards/r7rs/
+ * in the GNU AI repo): identity of the document (url, sha256, size) and
+ * its full scope (standard libraries, language features, SRFI
+ * libraries, books), so a script can rely on it without fetching
+ * the PDF. */
+static void
+do_spec (const char *name)
+{
+  size_t n = 0;
+  const char *r = orc_spec_response (name, &n);
+
+  if (r == NULL || n >= sizeof eng.slot)
+    {
+      slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                      ORC_INVALID_VALUE, "spec"));
+      return;
+    }
+  memcpy (eng.slot, r, n);
+  eng.slot_len = n;
 }
 
 /* ---------------------------------------------------------------------
@@ -3755,6 +3781,14 @@ orc_engine_process_line (const char *line, size_t len)
        * the helpers it calls (persist_scored_instances) take
        * eng.lock themselves. */
       do_canary (&req);
+      return 0;
+
+    case ORC_CMD_SPEC:
+      /* Reference standard (version dev), e.g. R7RS for Scheme:
+       * read-only, synchronous, answered from the embedded table. */
+      pthread_mutex_lock (&eng.lock);
+      do_spec (req.spec_name);
+      pthread_mutex_unlock (&eng.lock);
       return 0;
 
     case ORC_CMD_AGENT:

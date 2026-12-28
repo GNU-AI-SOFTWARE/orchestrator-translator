@@ -90,6 +90,62 @@ S=$(sh -c "printf '%s\n' '0.5,0.3' >> '$WORK/llm1.in' && cat '$WORK/llm1.out'")
 printf '%s' "$S" | grep -q '0.9' \
     || fail "a plain sh snippet must drive /llm1 (write llm1.in, read llm1.out): $S"
 
+# --- 6. the spec command serves the embedded reference standards ------
+# {"command": "spec", "name": "r7rs"} answers the R7RS report of the
+# Scheme language (version de developpement) archived under
+# docs/standards/r7rs/ in the GNU AI repo — one plain line, like any
+# other command.
+R=$("$WORK/drive.sh" "$BINARY" "$WORK" '{"command": "spec", "name": "r7rs"}')
+printf '%s' "$R" | grep -q '"spec": "r7rs"' \
+    || fail "spec must answer with the r7rs name: $R"
+printf '%s' "$R" | grep -q '"version": "dev"' \
+    || fail "spec must carry the dev version: $R"
+printf '%s' "$R" | grep -q 'standards.scheme.org/official/r7rs.pdf' \
+    || fail "spec must carry the canonical R7RS url: $R"
+printf '%s' "$R" | grep -q '"(scheme base)"' \
+    || fail "spec must list the R7RS standard libraries: $R"
+# ALL the features of the Scheme language documented by docs.scheme.org:
+# the 75 SRFI (srfi-0..srfi-175), the 5 books, docs.scheme.org itself.
+printf '%s' "$R" | grep -q '"srfi_count": 75' \
+    || fail "spec must count the 75 SRFI of docs.scheme.org: $R"
+printf '%s' "$R" | grep -q '"id": "srfi-175"' \
+    || fail "spec must list srfi-175 (ascii): $R"
+printf '%s' "$R" | grep -q 'https://docs.scheme.org/' \
+    || fail "spec must reference https://docs.scheme.org/: $R"
+printf '%s' "$R" | grep -q 'Structure and Interpretation of Computer Programs' \
+    || fail "spec must list the docs.scheme.org books: $R"
+
+R=$("$WORK/drive.sh" "$BINARY" "$WORK" '{"command": "spec", "name": "r8rs"}')
+printf '%s' "$R" | grep -q '{"invalid": "spec"}' \
+    || fail "an unknown spec must answer invalid spec: $R"
+
+# --- 7. the same commands in Scheme syntax (R7RS S-expressions) -----
+# A line starting with '(' is read as Scheme: same commands, same
+# keyword names with the '#:' prefix, same bounds, same JSON answers.
+R=$("$WORK/drive.sh" "$BINARY" "$WORK" '(status)')
+printf '%s' "$R" | grep -q '"run_id":' \
+    || fail "scheme (status) must answer with run_id: $R"
+
+R=$("$WORK/drive.sh" "$BINARY" "$WORK" '(spec #:name "r7rs")')
+printf '%s' "$R" | grep -q '"spec": "r7rs"' \
+    || fail "scheme (spec #:name \"r7rs\") must serve r7rs: $R"
+printf '%s' "$R" | grep -q '"srfi_count": 75' \
+    || fail "scheme spec must carry all the scheme features: $R"
+
+R=$("$WORK/drive.sh" "$BINARY" "$WORK" \
+    '(run #:instances 1 #:topologies ("2,4,1") #:input (0.5 0.3) #:aggregate mean)' \
+    '(result)')
+L1=$(printf '%s\n' "$R" | sed -n '1p')
+L2=$(printf '%s\n' "$R" | sed -n '2p')
+printf '%s' "$L1" | grep -q '"run_id": 1' || fail "scheme run must get run_id 1: $L1"
+printf '%s' "$L2" | grep -q '"output":' || fail "scheme (result) must carry output: $L2"
+
+R=$("$WORK/drive.sh" "$BINARY" "$WORK" '(spec #:name "r8rs")' '(bogus 1)')
+printf '%s\n' "$R" | sed -n '1p' | grep -q '{"invalid": "spec"}' \
+    || fail "scheme unknown spec must answer invalid spec: $R"
+printf '%s\n' "$R" | sed -n '2p' | grep -q '{"invalid": "command"}' \
+    || fail "scheme unknown command must answer invalid command: $R"
+
 if [ "$FAIL" = 0 ]; then
     say "test_scriptable: OK"
     exit 0

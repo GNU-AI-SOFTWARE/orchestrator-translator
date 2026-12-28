@@ -1,0 +1,762 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org> */
+
+/*
+ * scheme.c — Lecteur de commandes /orchestrate en syntaxe Scheme (R7RS).
+ *
+ * Une ligne qui commence par '(' est une S-expression :
+ *   (status)  (result)  (history)  (watch)  (metrics)  (queue)
+ *   (spec "r7rs")            ou  (spec #:name "r7rs")
+ *   (fetch "https://…")      ou  (fetch #:url "…")
+ *   (replay 1)               ou  (replay #:run_id 1)
+ *   (run #:instances 1 #:topologies ("2,4,1") #:input (0.5 0.3)
+ *        #:aggregate mean)
+ *   (autolearn #:enabled #t #:threshold 0.9)
+ *   (agent #:goal "…" #:tools (status metrics) #:max-turns 8)
+ *
+ * Mêmes commandes, mêmes mots-clés que le JSON (préfixés '#:' comme les
+ * keywords R7RS), mêmes bornes : une violation reste une réponse
+ * "invalid" lisible, jamais un crash.  Aucune allocation : chaînes et
+ * symboles décodés vont dans l'arène fournie par le caller.
+ */
+
+#include "scheme.h"
+#include "contract_internal.h"
+
+#include <ctype.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct ssc
+  {
+    const char *s;
+    size_t pos, len;
+    char *arena;
+    size_t cap, used;
+  };
+
+static void
+s_skip_ws (struct ssc *sc)
+{
+  while (sc->pos < sc->len)
+    {
+      char c = sc->s[sc->pos];
+      if (c == ';')                             /* commentaire de ligne */
+        {
+          while (sc->pos < sc->len && sc->s[sc->pos] != '\n')
+            sc->pos++;
+        }
+      else if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+        sc->pos++;
+      else
+        break;
+    }
+}
+
+static char
+s_peek (struct ssc *sc)
+{
+  return sc->pos < sc->len ? sc->s[sc->pos] : '\0';
+}
+
+static char
+s_next (struct ssc *sc)
+{
+  return sc->pos < sc->len ? sc->s[sc->pos++] : '\0';
+}
+
+static const char *
+s_arena (struct ssc *sc, const char *p, size_t len)
+{
+  char *out;
+
+  if (len + 1 > sc->cap - sc->used)
+    return NULL;
+  out = sc->arena + sc->used;
+  memcpy (out, p, len);
+  out[len] = '\0';
+  sc->used += len + 1;
+  return out;
+}
+
+/* Chaîne "…" décodée dans l'arène. */
+static const char *
+s_string (struct ssc *sc)
+{
+  char *buf;
+  size_t n = 0;
+
+  if (s_next (sc) != '"')
+    return NULL;
+  if (sc->used >= sc->cap)
+    return NULL;
+  buf = sc->arena + sc->used;
+  while (sc->pos < sc->len)
+    {
+      char c = sc->s[sc->pos++];
+      if (c == '"')
+        {
+          buf[n] = '\0';
+          sc->used += n + 1;
+          return buf;
+        }
+      if (c == '\\' && sc->pos < sc->len)
+        {
+          char e = sc->s[sc->pos++];
+          switch (e)
+            {
+            case 'n': c = '\n'; break;
+            case 't': c = '\t'; break;
+            case 'r': c = '\r'; break;
+            case '\\': c = '\\'; break;
+            case '"': c = '"'; break;
+            default: return NULL;
+            }
+        }
+      if (n + 2 > sc->cap - sc->used)
+        return NULL;
+      buf[n++] = c;
+    }
+  return NULL;
+}
+
+/* Symbole ou keyword (#:name), copié dans l'arène. */
+static const char *
+s_symbol (struct ssc *sc)
+{
+  size_t start = sc->pos;
+
+  while (sc->pos < sc->len)
+    {
+      char c = sc->s[sc->pos];
+      if (isspace ((unsigned char) c) || c == '(' || c == ')'
+          || c == '"' || c == ';')
+        break;
+      sc->pos++;
+    }
+  if (sc->pos == start)
+    return NULL;
+  return s_arena (sc, sc->s + start, sc->pos - start);
+}
+
+enum sval_kind { SVAL_NONE, SVAL_STR, SVAL_SYM, SVAL_NUM, SVAL_BOOL,
+                 SVAL_LIST, SVAL_KEYWORD, SVAL_END };
+
+struct sval
+  {
+    enum sval_kind kind;
+    const char *str;      /* STR / SYM / KEYWORD (arène, NUL) */
+    double num;
+    int boolean;
+  };
+
+static struct sval
+s_none (void)
+{
+  struct sval v;
+  v.kind = SVAL_NONE; v.str = NULL; v.num = 0; v.boolean = 0;
+  return v;
+}
+
+/* Parse une valeur ; SVAL_LIST laisse le scanner SUR le '(' (le caller
+ * itère avec s_list_next), SVAL_END = ')' de liste consommé. */
+static struct sval
+s_value (struct ssc *sc)
+{
+  struct sval v = s_none ();
+  char c;
+
+  s_skip_ws (sc);
+  c = s_peek (sc);
+  if (c == '\0')
+    return v;
+  if (c == '(')
+    {
+      v.kind = SVAL_LIST;
+      return v;
+    }
+  if (c == ')')
+    {
+      sc->pos++;
+      v.kind = SVAL_END;
+      return v;
+    }
+  if (c == '"')
+    {
+      const char *s = s_string (sc);
+      if (s == NULL)
+        return v;
+      v.kind = SVAL_STR; v.str = s;
+      return v;
+    }
+  if (c == '#' && sc->pos + 1 < sc->len)
+    {
+      char n = sc->s[sc->pos + 1];
+      if (n == 't' || n == 'f')
+        {
+          size_t save = sc->pos;
+          sc->pos += 2;
+          if (sc->pos < sc->len && isalnum ((unsigned char) sc->s[sc->pos]))
+            sc->pos = save;                     /* ex. #true: symbole */
+          else
+            {
+              v.kind = SVAL_BOOL;
+              v.boolean = (n == 't');
+              return v;
+            }
+        }
+      else if (n == ':')
+        {
+          sc->pos += 2;                         /* '#' ':' */
+          {
+            const char *k = s_symbol (sc);
+            if (k == NULL)
+              return v;
+            v.kind = SVAL_KEYWORD; v.str = k;
+            return v;
+          }
+        }
+      return v;
+    }
+  /* nombre ou symbole */
+  {
+    size_t start = sc->pos;
+    const char *tok;
+    char *end;
+    double d;
+
+    while (sc->pos < sc->len)
+      {
+        char ch = sc->s[sc->pos];
+        if (isspace ((unsigned char) ch) || ch == '(' || ch == ')'
+            || ch == '"' || ch == ';')
+          break;
+        sc->pos++;
+      }
+    if (sc->pos == start)
+      return v;
+    tok = s_arena (sc, sc->s + start, sc->pos - start);
+    if (tok == NULL)
+      return v;
+    d = strtod (tok, &end);
+    if (end != tok && *end == '\0')
+      {
+        v.kind = SVAL_NUM; v.num = d;
+        return v;
+      }
+    /* rationnel scheme a/b (ex. 1/6 emis par write) : accepté en
+     * décimal, comme tout nombre R7RS. */
+    {
+      const char *slash = strchr (tok, '/');
+      if (slash != NULL && slash != tok)
+        {
+          char *e1, *e2;
+          double a = strtod (tok, &e1);
+          double b = strtod (slash + 1, &e2);
+          if (e1 == slash && *e2 == '\0' && b != 0)
+            {
+              v.kind = SVAL_NUM; v.num = a / b;
+              return v;
+            }
+        }
+    }
+    v.kind = SVAL_SYM; v.str = tok;
+    return v;
+  }
+}
+
+/* Itère une liste ouverte : valeur suivante, SVAL_END sur ')'. */
+static struct sval
+s_list_next (struct ssc *sc)
+{
+  s_skip_ws (sc);
+  if (s_peek (sc) == ')')
+    {
+      sc->pos++;
+      return (struct sval) { SVAL_END, NULL, 0, 0 };
+    }
+  return s_value (sc);
+}
+
+static void
+s_fail (struct orc_request *req, enum orc_invalid why, const char *detail)
+{
+  req->command = ORC_CMD_INVALID;
+  req->invalid = why;
+  set_detail (req, detail);
+}
+
+static bool
+s_num_int (struct sval v, long long *out)
+{
+  if (v.kind != SVAL_NUM || v.num != (double) (long long) v.num)
+    return false;
+  *out = (long long) v.num;
+  return true;
+}
+
+/* ---- remplissage des champs ------------------------------------------- */
+
+struct sdesc_flags { bool instances, topologies, input, aggregate; };
+
+static int
+s_field_desc (struct orc_request *req, const char *key, struct sval v,
+              struct ssc *sc, struct sdesc_flags *f)
+{
+  struct orc_descriptor *d = &req->desc;
+
+  if (strcmp (key, "instances") == 0)
+    {
+      long long n;
+      if (!s_num_int (v, &n) || n < 1 || n > ORC_MAX_INSTANCES)
+        { s_fail (req, ORC_INVALID_VALUE, "instances"); return -1; }
+      d->instances = (int) n;
+      f->instances = true;
+    }
+  else if (strcmp (key, "topologies") == 0)
+    {
+      if (v.kind == SVAL_STR || v.kind == SVAL_SYM)
+        {
+          if (strcmp (v.str, "auto") == 0)
+            d->auto_topologies = true;
+          else if (strlen (v.str) < ORC_MAX_TOPOLOGY)
+            strcpy (d->topologies[d->n_topologies++], v.str);
+          else
+            { s_fail (req, ORC_INVALID_VALUE, "topologies"); return -1; }
+        }
+      else if (v.kind == SVAL_LIST)
+        {
+          s_next (sc);                          /* '(' */
+          for (;;)
+            {
+              struct sval t = s_list_next (sc);
+              if (t.kind == SVAL_END)
+                break;
+              if (t.kind != SVAL_STR || d->n_topologies >= ORC_MAX_TOPOLOGIES
+                  || strlen (t.str) >= ORC_MAX_TOPOLOGY)
+                { s_fail (req, ORC_INVALID_VALUE, "topologies"); return -1; }
+              strcpy (d->topologies[d->n_topologies++], t.str);
+            }
+        }
+      else
+        { s_fail (req, ORC_INVALID_TYPE, "topologies"); return -1; }
+      f->topologies = true;
+    }
+  else if (strcmp (key, "input") == 0)
+    {
+      if (v.kind != SVAL_LIST)
+        { s_fail (req, ORC_INVALID_TYPE, "input"); return -1; }
+      s_next (sc);                              /* '(' */
+      for (;;)
+        {
+          struct sval x = s_list_next (sc);
+          if (x.kind == SVAL_END)
+            break;
+          if (x.kind != SVAL_NUM || d->n_input >= ORC_MAX_INPUT)
+            { s_fail (req, ORC_INVALID_VALUE, "input"); return -1; }
+          d->input[d->n_input++] = x.num;
+        }
+      f->input = true;
+    }
+  else if (strcmp (key, "aggregate") == 0)
+    {
+      if (v.kind != SVAL_STR && v.kind != SVAL_SYM)
+        { s_fail (req, ORC_INVALID_TYPE, "aggregate"); return -1; }
+      if (strcmp (v.str, "majority") != 0 && strcmp (v.str, "mean") != 0)
+        { s_fail (req, ORC_INVALID_VALUE, "aggregate"); return -1; }
+      strcpy (d->aggregate, v.str);
+      f->aggregate = true;
+    }
+  else if (strcmp (key, "priority") == 0)
+    {
+      long long n;
+      if (!s_num_int (v, &n) || n < -99 || n > 99)
+        { s_fail (req, ORC_INVALID_VALUE, "priority"); return -1; }
+      d->priority = (int) n;
+    }
+  else
+    return 1;                                   /* pas une clé descripteur */
+  return 0;
+}
+
+/* Traite UNE paire keyword selon la commande courante. */
+static int
+s_field (struct orc_request *req, const char *key, struct sval v,
+         struct ssc *sc, struct sdesc_flags *f)
+{
+  long long n;
+
+  /* clés communes au descripteur d'abord */
+  if (req->command == ORC_CMD_RUN || req->command == ORC_CMD_CONVERSATION
+      || req->command == ORC_CMD_SHARD || req->command == ORC_CMD_CANARY
+      || req->command == ORC_CMD_FETCH_RUN)
+    {
+      int r = s_field_desc (req, key, v, sc, f);
+      if (r >= 0)
+        return r;
+    }
+
+  switch (req->command)
+    {
+    case ORC_CMD_SPEC:
+      if (strcmp (key, "name") == 0)
+        {
+          if (v.kind != SVAL_STR || strlen (v.str) == 0
+              || strlen (v.str) >= sizeof req->spec_name)
+            { s_fail (req, ORC_INVALID_VALUE, "name"); return -1; }
+          strcpy (req->spec_name, v.str);
+          req->has_spec_name = true;
+          return 0;
+        }
+      break;
+    case ORC_CMD_FETCH:
+    case ORC_CMD_FETCH_RUN:
+      if (strcmp (key, "url") == 0)
+        {
+          if (v.kind != SVAL_STR || strlen (v.str) >= sizeof req->url)
+            { s_fail (req, ORC_INVALID_VALUE, "url"); return -1; }
+          strcpy (req->url, v.str);
+          return 0;
+        }
+      break;
+    case ORC_CMD_REPLAY:
+    case ORC_CMD_CANCEL:
+      if (strcmp (key, "run_id") == 0 || strcmp (key, "run-id") == 0)
+        {
+          if (!s_num_int (v, &n) || n < 1)
+            { s_fail (req, ORC_INVALID_VALUE, "run_id"); return -1; }
+          req->run_id = n;
+          return 0;
+        }
+      break;
+    case ORC_CMD_AUTOLEARN:
+      if (strcmp (key, "enabled") == 0)
+        {
+          if (v.kind != SVAL_BOOL)
+            { s_fail (req, ORC_INVALID_TYPE, "enabled"); return -1; }
+          req->autolearn_set = true;
+          req->autolearn_enabled = v.boolean;
+          return 0;
+        }
+      if (strcmp (key, "threshold") == 0)
+        {
+          if (v.kind != SVAL_NUM)
+            { s_fail (req, ORC_INVALID_TYPE, "threshold"); return -1; }
+          req->has_threshold = true;
+          req->threshold = v.num;
+          return 0;
+        }
+      break;
+    case ORC_CMD_SCALE:
+      if (strcmp (key, "target") == 0)
+        {
+          if (!s_num_int (v, &n) || n < 0 || n > ORC_MAX_INSTANCES)
+            { s_fail (req, ORC_INVALID_VALUE, "target"); return -1; }
+          req->has_target = true;
+          req->scale_target = n;
+          return 0;
+        }
+      break;
+    case ORC_CMD_AUTOSCALE:
+      if (strcmp (key, "enabled") == 0)
+        {
+          if (v.kind != SVAL_BOOL)
+            { s_fail (req, ORC_INVALID_TYPE, "enabled"); return -1; }
+          req->autoscale_set = true;
+          req->autoscale_enabled = v.boolean;
+          return 0;
+        }
+      if (strcmp (key, "min") == 0 || strcmp (key, "max") == 0
+          || strcmp (key, "idle_timeout") == 0 || strcmp (key, "idle-timeout") == 0)
+        {
+          if (!s_num_int (v, &n))
+            { s_fail (req, ORC_INVALID_VALUE, key); return -1; }
+          req->autoscale_set = true;
+          if (strcmp (key, "min") == 0)
+            { req->has_min = true; req->min_online = n; }
+          else if (strcmp (key, "max") == 0)
+            { req->has_max = true; req->max_online = n; }
+          else
+            { req->has_idle = true; req->idle_timeout = n; }
+          return 0;
+        }
+      break;
+    case ORC_CMD_CONVERSATION:
+      if (strcmp (key, "rounds") == 0)
+        {
+          if (!s_num_int (v, &n) || n < 1 || n > 64)
+            { s_fail (req, ORC_INVALID_VALUE, "rounds"); return -1; }
+          req->rounds = n;
+          return 0;
+        }
+      break;
+    case ORC_CMD_SHARD:
+      if (strcmp (key, "model") == 0)
+        {
+          if (v.kind != SVAL_STR || strlen (v.str) >= sizeof req->model)
+            { s_fail (req, ORC_INVALID_VALUE, "model"); return -1; }
+          strcpy (req->model, v.str);
+          req->has_model = true;
+          return 0;
+        }
+      if (strcmp (key, "shards") == 0)
+        {
+          if (!s_num_int (v, &n) || n < 1)
+            { s_fail (req, ORC_INVALID_VALUE, "shards"); return -1; }
+          req->shards = n;
+          req->has_shards = true;
+          return 0;
+        }
+      break;
+    case ORC_CMD_CANARY:
+      if (strcmp (key, "model") == 0)
+        {
+          if (v.kind != SVAL_STR || strlen (v.str) >= sizeof req->model)
+            { s_fail (req, ORC_INVALID_VALUE, "model"); return -1; }
+          strcpy (req->model, v.str);
+          req->has_model = true;
+          return 0;
+        }
+      if (strcmp (key, "previous") == 0)
+        {
+          if (v.kind != SVAL_STR || strlen (v.str) >= sizeof req->previous)
+            { s_fail (req, ORC_INVALID_VALUE, "previous"); return -1; }
+          strcpy (req->previous, v.str);
+          req->has_previous = true;
+          return 0;
+        }
+      break;
+    case ORC_CMD_AGENT:
+      if (strcmp (key, "goal") == 0)
+        {
+          if (v.kind != SVAL_STR || strlen (v.str) == 0
+              || strlen (v.str) >= sizeof req->goal)
+            { s_fail (req, ORC_INVALID_VALUE, "goal"); return -1; }
+          strcpy (req->goal, v.str);
+          req->goal_len = strlen (v.str);
+          req->has_goal = true;
+          return 0;
+        }
+      if (strcmp (key, "tools") == 0)
+        {
+          if (v.kind != SVAL_LIST)
+            { s_fail (req, ORC_INVALID_TYPE, "tools"); return -1; }
+          s_next (sc);                          /* '(' */
+          for (;;)
+            {
+              struct sval t = s_list_next (sc);
+              if (t.kind == SVAL_END)
+                break;
+              if ((t.kind != SVAL_SYM && t.kind != SVAL_STR)
+                  || req->n_tools >= 16
+                  || strlen (t.str) >= sizeof req->tools[0])
+                { s_fail (req, ORC_INVALID_VALUE, "tools"); return -1; }
+              strcpy (req->tools[req->n_tools++], t.str);
+            }
+          req->tools_set = true;
+          return 0;
+        }
+      if (strcmp (key, "max_turns") == 0 || strcmp (key, "max-turns") == 0)
+        {
+          if (!s_num_int (v, &n) || n < 1 || n > 64)
+            { s_fail (req, ORC_INVALID_VALUE, "max_turns"); return -1; }
+          req->max_turns = n;
+          return 0;
+        }
+      if (strcmp (key, "instance") == 0)
+        {
+          if (!s_num_int (v, &n) || n < 1)
+            { s_fail (req, ORC_INVALID_VALUE, "instance"); return -1; }
+          req->agent_instance = n;
+          return 0;
+        }
+      if (strcmp (key, "fleet") == 0)
+        {
+          if (!s_num_int (v, &n) || n < 1 || n > ORC_MAX_INSTANCES)
+            { s_fail (req, ORC_INVALID_VALUE, "fleet"); return -1; }
+          req->agent_fleet = n;
+          return 0;
+        }
+      if (strcmp (key, "budget") == 0)
+        {
+          if (!s_num_int (v, &n) || n < 1 || n > 64LL * 1024 * 1024)
+            { s_fail (req, ORC_INVALID_VALUE, "budget"); return -1; }
+          req->agent_budget = n;
+          return 0;
+        }
+      break;
+    default:
+      break;
+    }
+  s_fail (req, ORC_INVALID_KEY, key);
+  return -1;
+}
+
+/* ---- point d'entrée ---------------------------------------------------- */
+
+int
+orc_parse_scheme (const char *line, size_t len,
+                    char *scratch, size_t scratch_cap,
+                    struct orc_request *req)
+{
+  struct ssc sc;
+  const char *cmd;
+  struct sdesc_flags f = { false, false, false, false };
+  bool positional_done = false;
+
+  memset (req, 0, sizeof *req);
+  req->command = ORC_CMD_INVALID;
+  req->invalid = ORC_INVALID_LINE;
+
+  sc.s = line;
+  sc.pos = 0;
+  sc.len = len;
+  sc.arena = scratch;
+  sc.cap = scratch_cap;
+  sc.used = 0;
+
+  s_skip_ws (&sc);
+  if (s_peek (&sc) != '(')
+    return 0;                                   /* pas une S-expression */
+  sc.pos++;
+  s_skip_ws (&sc);
+  cmd = s_symbol (&sc);
+  if (cmd == NULL)
+    {
+      s_fail (req, ORC_INVALID_JSON, "(");
+      return -1;
+    }
+
+  if (strcmp (cmd, "status") == 0)
+    req->command = ORC_CMD_STATUS;
+  else if (strcmp (cmd, "result") == 0)
+    req->command = ORC_CMD_RESULT;
+  else if (strcmp (cmd, "history") == 0)
+    req->command = ORC_CMD_HISTORY;
+  else if (strcmp (cmd, "watch") == 0)
+    req->command = ORC_CMD_WATCH;
+  else if (strcmp (cmd, "metrics") == 0)
+    req->command = ORC_CMD_METRICS;
+  else if (strcmp (cmd, "queue") == 0)
+    req->command = ORC_CMD_QUEUE;
+  else if (strcmp (cmd, "spec") == 0)
+    req->command = ORC_CMD_SPEC;
+  else if (strcmp (cmd, "fetch") == 0)
+    req->command = ORC_CMD_FETCH;
+  else if (strcmp (cmd, "fetch-run") == 0 || strcmp (cmd, "fetch_run") == 0)
+    { req->command = ORC_CMD_FETCH_RUN; req->input_optional = true; }
+  else if (strcmp (cmd, "replay") == 0)
+    req->command = ORC_CMD_REPLAY;
+  else if (strcmp (cmd, "cancel") == 0)
+    req->command = ORC_CMD_CANCEL;
+  else if (strcmp (cmd, "autolearn") == 0)
+    req->command = ORC_CMD_AUTOLEARN;
+  else if (strcmp (cmd, "scale") == 0)
+    req->command = ORC_CMD_SCALE;
+  else if (strcmp (cmd, "autoscale") == 0)
+    req->command = ORC_CMD_AUTOSCALE;
+  else if (strcmp (cmd, "conversation") == 0)
+    req->command = ORC_CMD_CONVERSATION;
+  else if (strcmp (cmd, "shard") == 0)
+    req->command = ORC_CMD_SHARD;
+  else if (strcmp (cmd, "canary") == 0)
+    req->command = ORC_CMD_CANARY;
+  else if (strcmp (cmd, "agent") == 0)
+    req->command = ORC_CMD_AGENT;
+  else if (strcmp (cmd, "run") == 0)
+    req->command = ORC_CMD_RUN;
+  else
+    {
+      s_fail (req, ORC_INVALID_VALUE, "command");
+      return -1;
+    }
+
+  /* Corps de la liste : paires keyword, ou UNE valeur positionnelle
+   * pour spec / fetch / replay / cancel. */
+  for (;;)
+    {
+      struct sval k = s_list_next (&sc);
+
+      if (k.kind == SVAL_END)
+        break;
+      if (k.kind == SVAL_KEYWORD)
+        {
+          struct sval v = s_value (&sc);
+          if (v.kind == SVAL_NONE)
+            {
+              s_fail (req, ORC_INVALID_JSON, k.str);
+              return -1;
+            }
+          if (s_field (req, k.str, v, &sc, &f) < 0)
+            return -1;
+          continue;
+        }
+      /* valeur positionnelle : une seule, pour les 4 commandes simples */
+      if (!positional_done
+          && (req->command == ORC_CMD_SPEC || req->command == ORC_CMD_FETCH
+              || req->command == ORC_CMD_REPLAY || req->command == ORC_CMD_CANCEL))
+        {
+          positional_done = true;
+          if (req->command == ORC_CMD_SPEC)
+            {
+              if (k.kind != SVAL_STR || strlen (k.str) >= sizeof req->spec_name)
+                { s_fail (req, ORC_INVALID_VALUE, "name"); return -1; }
+              strcpy (req->spec_name, k.str);
+              req->has_spec_name = true;
+            }
+          else if (req->command == ORC_CMD_FETCH)
+            {
+              if (k.kind != SVAL_STR || strlen (k.str) >= sizeof req->url)
+                { s_fail (req, ORC_INVALID_VALUE, "url"); return -1; }
+              strcpy (req->url, k.str);
+            }
+          else
+            {
+              long long n;
+              if (!s_num_int (k, &n) || n < 1)
+                { s_fail (req, ORC_INVALID_VALUE, "run_id"); return -1; }
+              req->run_id = n;
+            }
+          continue;
+        }
+      s_fail (req, ORC_INVALID_KEY, "keyword");
+      return -1;
+    }
+
+  s_skip_ws (&sc);
+  if (sc.pos != sc.len)
+    {
+      s_fail (req, ORC_INVALID_LINE, cmd);
+      return -1;
+    }
+
+  /* Validations finales — identiques au contrat JSON. */
+  if (req->command == ORC_CMD_SPEC && !req->has_spec_name)
+    { s_fail (req, ORC_INVALID_FIELD, "name"); return -1; }
+  if ((req->command == ORC_CMD_FETCH || req->command == ORC_CMD_FETCH_RUN)
+      && req->url[0] == '\0')
+    { s_fail (req, ORC_INVALID_FIELD, "url"); return -1; }
+  if ((req->command == ORC_CMD_REPLAY || req->command == ORC_CMD_CANCEL)
+      && req->run_id <= 0)
+    { s_fail (req, ORC_INVALID_FIELD, "run_id"); return -1; }
+  if (req->command == ORC_CMD_SCALE && !req->has_target)
+    { s_fail (req, ORC_INVALID_FIELD, "target"); return -1; }
+  if (req->command == ORC_CMD_AUTOSCALE && !req->autoscale_set)
+    { s_fail (req, ORC_INVALID_FIELD, "autoscale"); return -1; }
+  if (req->command == ORC_CMD_AGENT && !req->has_goal)
+    { s_fail (req, ORC_INVALID_FIELD, "goal"); return -1; }
+  if (req->command == ORC_CMD_RUN || req->command == ORC_CMD_CONVERSATION
+      || req->command == ORC_CMD_SHARD || req->command == ORC_CMD_CANARY)
+    {
+      if (!f.instances) { s_fail (req, ORC_INVALID_FIELD, "instances"); return -1; }
+      if (!f.topologies) { s_fail (req, ORC_INVALID_FIELD, "topologies"); return -1; }
+      if (!f.aggregate) { s_fail (req, ORC_INVALID_FIELD, "aggregate"); return -1; }
+      if (req->command != ORC_CMD_FETCH_RUN && !f.input)
+        { s_fail (req, ORC_INVALID_FIELD, "input"); return -1; }
+      if (req->command == ORC_CMD_SHARD && (!req->has_model || !req->has_shards))
+        { s_fail (req, ORC_INVALID_FIELD, req->has_model ? "shards" : "model"); return -1; }
+      if (req->command == ORC_CMD_CANARY && !req->has_model)
+        { s_fail (req, ORC_INVALID_FIELD, "model"); return -1; }
+    }
+  return 1;
+}

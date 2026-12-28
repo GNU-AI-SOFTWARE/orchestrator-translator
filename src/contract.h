@@ -31,7 +31,10 @@
 #define ORC_MAX_INPUT      64              /* values per input vector */
 #define ORC_MAX_OUTPUT     256             /* values per instance output */
 #define ORC_SCRATCH        (ORC_MAX_LINE + 4096u)
-#define ORC_MAX_RESPONSE   2048             /* status/result JSON bound */
+#define ORC_MAX_RESPONSE   (16u * 1024u)   /* status/result JSON bound;
+                                             * the spec command serves the
+                                             * embedded standards (~10 KiB),
+                                             * hence 16 KiB, not 2 KiB */
 
 /* --- Commands --------------------------------------------------------- */
 enum orc_command
@@ -60,6 +63,9 @@ enum orc_command
                           /*  + descriptor keys} : the instances     */
                           /*  talk to each other for N rounds, the    */
                           /*  transcript is archived in /db           */
+    ORC_CMD_SPEC,         /* {"command": "spec", "name": "r7rs"} — reference */
+                          /*  standard embarquee (version dev), ex. le    */
+                          /*  R7RS du langage Scheme (docs/standards/)    */
   };
 
 /* --- Readable reasons of the "invalid" response ----------------------- */
@@ -138,6 +144,9 @@ struct orc_request
     long long max_online;
     bool has_idle;
     long long idle_timeout;     /* seconds before scaling down when idle */
+    /* spec: {"command": "spec", "name": "r7rs"} */
+    char spec_name[64];         /* required, e.g. "r7rs" */
+    bool has_spec_name;
     /* When command is ORC_CMD_INVALID: */
     enum orc_invalid invalid;
     char invalid_detail[32];

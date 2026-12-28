@@ -69,11 +69,43 @@ One JSON line per `write`, one response line served by `read`
 - `{"command": "agent", "goal": "...", ...}` — the world-agent loop
   over `/llm<N>` (bounded tools, replayable run, transcript archived
   as `agent://run-N`), see [docs/WORLD-AGENT.md](docs/WORLD-AGENT.md).
+- `{"command": "spec", "name": "r7rs"}` — an embedded reference standard
+  (version de developpement): answers the identity and **all the
+  features** of the language archived under `docs/standards/<name>/`
+  in the GNU AI repo.  For `r7rs` (Scheme): the R7RS report, URL
+  canonique <https://standards.scheme.org/official/r7rs.pdf>, sha256,
+  the 16 R7RS standard libraries, the language features, and everything
+  documented by <https://docs.scheme.org/> — the 75 SRFI
+  (srfi-0…srfi-175 with their `(srfi N)` library names and URLs) and
+  the 5 books (SICP, TYScheme, Schintro, Scheme Guide, Wikibooks).
+  Unknown name → `{"invalid": "spec"}`; missing `"name"` →
+  `{"invalid": "name"}`.
 
 Contract violations are answers (`{"invalid": "<reason>"}`), only
 the transport fails as `EIO`. The complete contract — descriptor
 fields and bounds, wire formats to the instances, status and
 result shapes, confidence — is [SPEC.md](SPEC.md).
+
+### Scheme syntax (R7RS S-expressions)
+
+Any line starting with `(` is read as a **Scheme S-expression** —
+same commands, same keyword names with the R7RS `#:keyword` prefix,
+same bounds, same JSON answers — so Scheme programmers can script the
+node with the syntax they know (`src/scheme.c`):
+
+```scheme
+(status)
+(spec #:name "r7rs")
+(run #:instances 1 #:topologies ("2,4,1") #:input (0.5 0.3)
+     #:aggregate mean)                  ; aggregate may be a symbol
+(autolearn #:enabled #t #:threshold 0.9)
+(replay #:run_id 1)
+(agent #:goal "…" #:tools (status metrics) #:max-turns 8)
+```
+
+A Scheme client example (Guile, R7RS `cond`/`let`/`map`) lives in
+`GNU-AI-SOFTWARE/exemples/hello-python/` (`gnuai.scm`,
+`hello-python.scm`).
 
 ## Verification mode (any POSIX system)
 
