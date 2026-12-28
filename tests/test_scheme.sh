@@ -87,6 +87,17 @@ check '(run #:instances 1 #:topologies ("2,4,1") #:input (0.5) #:aggregate "mean
 check '("not-a-symbol")'                    '{"invalid":'
 check '(status) extra'                       '{"invalid":'
 
+# --- Common Lisp reader forms -----------------------------------------
+check '#| commentaire bloc |# (status)'       '"run_id":'
+check '#| imbrique #| deux |# un |# (status)'    '"run_id":'
+check '`(status)'                                '"run_id":'
+check '(run #:instances #x1 #:topologies ("2,4,1") #:input (#b1010 #o17 2d1 1.5e1 1/3) #:aggregate mean)' '"run_id":'
+check '(run :instances 1 :topologies ("2,4,1") :input (0.5) :aggregate :mean)' '"run_id":'
+check '(spec :name "r7rs")'                      '"srfi_count": 75'
+check '(agents)'                                 '"count": 72'
+check "(quote (spec))"                           '{"invalid": "quote"}'
+check '(run #:instances 1 #:topologies ("2,4,1") #:input (0.5) #:aggregate |mean value|)' '{"invalid": "aggregate"}'
+
 if [ "$FAIL" = 0 ]; then
     say "test_scheme: OK"
     exit 0

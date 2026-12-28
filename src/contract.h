@@ -66,6 +66,8 @@ enum orc_command
     ORC_CMD_SPEC,         /* {"command": "spec", "name": "r7rs"} — reference */
                           /*  standard embarquee (version dev), ex. le    */
                           /*  R7RS du langage Scheme (docs/standards/)    */
+    ORC_CMD_AGENTS,       /* {"command": "agents"} — liste embarquee des    */
+                          /*  agents GNU AI (.opencode/agents)           */
   };
 
 /* --- Readable reasons of the "invalid" response ----------------------- */

@@ -55,6 +55,7 @@
 
 #include "orchestrate.h"
 #include "spec_data.h"
+#include "agents_data.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -917,6 +918,25 @@ do_fetch_run (const struct orc_request *req)
    * object — the vector is reproducible from the archived content. */
   rc = submit_run (&desc);
   return rc;
+}
+
+/* do_agents — {"command":"agents"} / (agents): the embedded list of the
+ * GNU AI agents (.opencode/agents + agents-registry.json of the
+ * GNU-AI-SOFTWARE repo, generated into src/agents_data.c). */
+static void
+do_agents (void)
+{
+  const char *r = orc_agents_json ();
+  size_t n = strlen (r);
+
+  if (n >= sizeof eng.slot)
+    {
+      slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
+                                      ORC_INVALID_TOOLONG, "agents"));
+      return;
+    }
+  memcpy (eng.slot, r, n);
+  eng.slot_len = n;
 }
 
 /* do_spec — {"command":"spec","name":"r7rs"}: answer with the embedded
@@ -3788,6 +3808,13 @@ orc_engine_process_line (const char *line, size_t len)
        * read-only, synchronous, answered from the embedded table. */
       pthread_mutex_lock (&eng.lock);
       do_spec (req.spec_name);
+      pthread_mutex_unlock (&eng.lock);
+      return 0;
+
+    case ORC_CMD_AGENTS:
+      /* Embedded agent registry (.opencode/agents): read-only. */
+      pthread_mutex_lock (&eng.lock);
+      do_agents ();
       pthread_mutex_unlock (&eng.lock);
       return 0;
 

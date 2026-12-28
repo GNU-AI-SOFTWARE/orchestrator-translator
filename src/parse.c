@@ -102,7 +102,8 @@ orc_parse (const char *line, size_t len,
    * par '(' — ou par '\'' (forme quotée '(commande)) — est lue par le
    * lecteur scheme (mêmes commandes, mêmes mots-clés avec '#:').
    * Retourne 0 si ce n'est pas du scheme. */
-  if (peek (&sc) == '(' || peek (&sc) == '\'')
+  if (peek (&sc) == '(' || peek (&sc) == '\'' || peek (&sc) == '`'
+      || (peek (&sc) == '#' && sc.pos + 1 < sc.len && sc.s[sc.pos + 1] == '|'))
     {
       int r = orc_parse_scheme (line, len, scratch, scratch_cap, req);
       if (r != 0)
@@ -217,6 +218,8 @@ orc_parse (const char *line, size_t len,
             req->command = ORC_CMD_CANARY;
           else if (strcmp (c, "spec") == 0)
             req->command = ORC_CMD_SPEC;
+          else if (strcmp (c, "agents") == 0)
+            req->command = ORC_CMD_AGENTS;
           else
             {
               req->invalid = ORC_INVALID_VALUE;

@@ -28,7 +28,8 @@ liborchcore_a_SOURCES = \
     sha256.c \
     tokenize.c \
     spec_data.c \
-    scheme.c
+    scheme.c \
+    agents_data.c
 
 noinst_HEADERS = \
     contract.h \
@@ -44,7 +45,8 @@ noinst_HEADERS = \
     sha256.h \
     tokenize.h \
     spec_data.h \
-    scheme.h
+    scheme.h \
+    agents_data.h
 
 AM_CPPFLAGS = -I$(top_srcdir)/src
 AM_CFLAGS = $(C23_CFLAGS) -Wall -Wextra
