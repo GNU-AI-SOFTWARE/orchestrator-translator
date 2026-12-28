@@ -98,6 +98,11 @@ check '(agents)'                                 '"count": 72'
 check "(quote (spec))"                           '{"invalid": "quote"}'
 check '(run #:instances 1 #:topologies ("2,4,1") #:input (0.5) #:aggregate |mean value|)' '{"invalid": "aggregate"}'
 
+# --- robustness: long reader-macro prefix runs must answer {"invalid": ...},
+# never crash (prefixes are consumed iteratively, no unbounded recursion) --
+check "$(printf "%.0s'" $(seq 1 60000))status)"   '{"invalid":'
+check "$(printf "%.0s#'" $(seq 1 30000))(status)"  '{"invalid":'
+
 if [ "$FAIL" = 0 ]; then
     say "test_scheme: OK"
     exit 0

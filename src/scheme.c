@@ -197,21 +197,43 @@ s_value (struct ssc *sc)
   c = s_peek (sc);
   if (c == '\0')
     return v;
-  /* Lisp/Clisp reader macros that evaluate to the next value:
-   * 'x (quote), `x (backquote), ,x ,@x (unquote), #'x (function). */
-  if (c == '\'' || c == '`' || c == ',' || c == '#')
+  /* Reader-macro prefixes that evaluate to the next value —
+   * 'x (quote), `x (backquote), ,x ,@x (unquote), #'x (function) —
+   * are consumed ITERATIVELY, not by recursion, so that a max-length
+   * (64 KiB) line full of prefixes cannot exhaust the stack, even on
+   * a thread with a small stack (GNU/Hurd). */
+  for (;;)
     {
-      if (c == '#')
+      if (c == '\'' || c == '`' || c == ',')
         {
+          sc->pos++;
+          if (c == ',' && s_peek (sc) == '@')
+            sc->pos++;                            /* ,@ */
+          s_skip_ws (sc);
+          c = s_peek (sc);
+          continue;
+        }
+      if (c == '#' && sc->pos + 1 < sc->len && sc->s[sc->pos + 1] == '\'')
+        {
+          sc->pos += 2;                           /* #'f = (function f) */
+          s_skip_ws (sc);
+          c = s_peek (sc);
+          continue;
+        }
+      break;
+    }
+  if (c == '\'' || c == '`' || c == ',')
+    {
+      /* only '#' remains possible here (handled below) */
+      return v;
+    }
+  if (c == '#')
+    {
           if (sc->pos + 1 >= sc->len)
             return v;
           char n = sc->s[sc->pos + 1];
-          if (n == '\'')                          /* #'f = (function f) */
-            {
-              sc->pos += 2;
-              return s_value (sc);
-            }
-          if (n == '(')                           /* #(...) vecteur -> liste */
+          /* #'f was already consumed by the prefix loop above */
+          if (n == '(')                           /* #(...) vector -> list */
             {
               sc->pos++;
               v.kind = SVAL_LIST;
@@ -291,12 +313,7 @@ s_value (struct ssc *sc)
                 return v;
               }
             }
-          return v;                               /* #autre chose: rejet */
-        }
-      sc->pos++;                                  /* ' ` , */
-      if (c == ',' && s_peek (sc) == '@')
-        sc->pos++;                                /* ,@ */
-      return s_value (sc);
+          return v;                               /* #other: rejected */
     }
   if (c == ')')
     {
