@@ -6,7 +6,7 @@
  *
  * Une ligne qui commence par '(' est une S-expression :
  *   (status)  (result)  (history)  (watch)  (metrics)  (queue)
- *   (spec "r7rs")            ou  (spec #:name "r7rs")
+ *   (spec "lisp")            ou  (spec #:name "lisp")
  *   (fetch "https://…")      ou  (fetch #:url "…")
  *   (replay 1)               ou  (replay #:run_id 1)
  *   (run #:instances 1 #:topologies ("2,4,1") #:input (0.5 0.3)

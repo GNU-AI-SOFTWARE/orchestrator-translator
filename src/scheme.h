@@ -6,7 +6,7 @@
  *
  * Une ligne qui commence par '(' est une S-expression, pas du JSON :
  *   (status)                          — les commandes sans argument
- *   (spec "r7rs")  (spec #:name "r7rs")
+ *   (spec "lisp")  (spec #:name "lisp")
  *   (fetch "https://…")  (fetch #:url "…")
  *   (replay 1)  (replay #:run_id 1)
  *   (run #:instances 1 #:topologies ("2,4,1") #:input (0.5 0.3)

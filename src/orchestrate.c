@@ -939,7 +939,7 @@ do_agents (void)
   eng.slot_len = n;
 }
 
-/* do_spec — {"command":"spec","name":"r7rs"}: answer with the embedded
+/* do_spec — {"command":"spec","name":"lisp"}: answer with the embedded
  * reference standard (version de developpement) that documents ALL
  * the features of the language, e.g. R7RS for Scheme with the 75
  * SRFI and the books of https://docs.scheme.org/.  The response body

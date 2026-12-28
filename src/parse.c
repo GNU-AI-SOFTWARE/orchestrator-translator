@@ -718,7 +718,7 @@ orc_parse (const char *line, size_t len,
         }
       else if (strcmp (keybuf, "name") == 0)
         {
-          /* spec: {"command": "spec", "name": "r7rs"} — the name may
+          /* spec: {"command": "spec", "name": "lisp"} — the name may
            * be validated only once the command is known (key order
            * is free), so just store it here. */
           const char *v;

@@ -69,10 +69,10 @@ One JSON line per `write`, one response line served by `read`
 - `{"command": "agent", "goal": "...", ...}` — the world-agent loop
   over `/llm<N>` (bounded tools, replayable run, transcript archived
   as `agent://run-N`), see [docs/WORLD-AGENT.md](docs/WORLD-AGENT.md).
-- `{"command": "spec", "name": "r7rs"}` — an embedded reference standard
+- `{"command": "spec", "name": "lisp"}` — an embedded reference standard
   (version de developpement): answers the identity and **all the
   features** of the language archived under `docs/standards/<name>/`
-  in the GNU AI repo.  For `r7rs` (Scheme): the R7RS report, URL
+  in the GNU AI repo.  For `lisp` (Scheme): the R7RS report, URL
   canonique <https://standards.scheme.org/official/r7rs.pdf>, sha256,
   the 16 R7RS standard libraries, the language features, and everything
   documented by <https://docs.scheme.org/> — the 75 SRFI
@@ -95,7 +95,7 @@ node with the syntax they know (`src/scheme.c`):
 
 ```scheme
 (status)
-(spec #:name "r7rs")
+(spec #:name "lisp")
 (run #:instances 1 #:topologies ("2,4,1") #:input (0.5 0.3)
      #:aggregate mean)                  ; aggregate may be a symbol
 (autolearn #:enabled #t #:threshold 0.9)

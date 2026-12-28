@@ -63,7 +63,7 @@ enum orc_command
                           /*  + descriptor keys} : the instances     */
                           /*  talk to each other for N rounds, the    */
                           /*  transcript is archived in /db           */
-    ORC_CMD_SPEC,         /* {"command": "spec", "name": "r7rs"} — reference */
+    ORC_CMD_SPEC,         /* {"command": "spec", "name": "lisp"} — reference */
                           /*  standard embarquee (version dev), ex. le    */
                           /*  R7RS du langage Scheme (docs/standards/)    */
     ORC_CMD_AGENTS,       /* {"command": "agents"} — liste embarquee des    */
@@ -146,8 +146,8 @@ struct orc_request
     long long max_online;
     bool has_idle;
     long long idle_timeout;     /* seconds before scaling down when idle */
-    /* spec: {"command": "spec", "name": "r7rs"} */
-    char spec_name[64];         /* required, e.g. "r7rs" */
+    /* spec: {"command": "spec", "name": "lisp"} */
+    char spec_name[64];         /* required, e.g. "lisp" */
     bool has_spec_name;
     /* When command is ORC_CMD_INVALID: */
     enum orc_invalid invalid;

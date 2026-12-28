@@ -91,13 +91,13 @@ printf '%s' "$S" | grep -q '0.9' \
     || fail "a plain sh snippet must drive /llm1 (write llm1.in, read llm1.out): $S"
 
 # --- 6. the spec command serves the embedded reference standards ------
-# {"command": "spec", "name": "r7rs"} answers the R7RS report of the
+# {"command": "spec", "name": "lisp"} answers the R7RS report of the
 # Scheme language (version de developpement) archived under
 # docs/standards/r7rs/ in the GNU AI repo — one plain line, like any
 # other command.
-R=$("$WORK/drive.sh" "$BINARY" "$WORK" '{"command": "spec", "name": "r7rs"}')
-printf '%s' "$R" | grep -q '"spec": "r7rs"' \
-    || fail "spec must answer with the r7rs name: $R"
+R=$("$WORK/drive.sh" "$BINARY" "$WORK" '{"command": "spec", "name": "lisp"}')
+printf '%s' "$R" | grep -q '"spec": "lisp"' \
+    || fail "spec must answer with the lisp name: $R"
 printf '%s' "$R" | grep -q '"version": "dev"' \
     || fail "spec must carry the dev version: $R"
 printf '%s' "$R" | grep -q 'standards.scheme.org/official/r7rs.pdf' \
@@ -126,9 +126,9 @@ R=$("$WORK/drive.sh" "$BINARY" "$WORK" '(status)')
 printf '%s' "$R" | grep -q '"run_id":' \
     || fail "scheme (status) must answer with run_id: $R"
 
-R=$("$WORK/drive.sh" "$BINARY" "$WORK" '(spec #:name "r7rs")')
-printf '%s' "$R" | grep -q '"spec": "r7rs"' \
-    || fail "scheme (spec #:name \"r7rs\") must serve r7rs: $R"
+R=$("$WORK/drive.sh" "$BINARY" "$WORK" '(spec #:name "lisp")')
+printf '%s' "$R" | grep -q '"spec": "lisp"' \
+    || fail "scheme (spec #:name \"lisp\") must serve lisp: $R"
 printf '%s' "$R" | grep -q '"srfi_count": 75' \
     || fail "scheme spec must carry all the scheme features: $R"
 
