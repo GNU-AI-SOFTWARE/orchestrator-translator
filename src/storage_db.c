@@ -511,13 +511,27 @@ orc_db_select (struct orc_db *db, const char *table,
    * the command thread, both of which select through here */
   pthread_mutex_lock (&db->lock);
 
-  w = snprintf (line, sizeof line, "{\"select\": \"%s\"", table);
+  /* SECURITY: the table name is data, never syntax — it goes through
+   * the same JSON string escaper as the values (the agent db_select
+   * tool feeds a table name extracted from LLM output; a quote in it
+   * must not break out of the instruction line). */
+  w = snprintf (line, sizeof line, "{\"select\": ");
   if (w < 0 || (size_t) w >= sizeof line)
     goto out;
   n = (size_t) w;
+  n = put_json_str (line, n, sizeof line, table);
+  if (n == 0)
+    goto out;
   if (where_col != NULL)
     {
+      /* SECURITY: only a pure digit run is emitted unquoted; anything
+       * else ("1 OR 1=1", "1}...") is an escaped JSON string, so a
+       * hostile where_val cannot alter the instruction syntax. */
       bool is_num = where_val[0] >= '0' && where_val[0] <= '9';
+
+      for (const char *p = where_val + 1; is_num && *p != '\0'; p++)
+        if (*p < '0' || *p > '9')
+          is_num = false;
 
       /* where_col/where_val are data, never syntax: the column goes
          through the same JSON string escaper as the values, and a

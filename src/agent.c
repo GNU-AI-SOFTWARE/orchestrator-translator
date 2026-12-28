@@ -89,13 +89,32 @@ in_allowlist (const char *name)
 
 /* Execute one tool; writes a bounded result (<= 64 KiB) into RES.
  * Returns 0 on success, -1 → session state "error". */
+/* path_has_dotdot — true when PATH contains a ".." component: such a
+ * path escapes its directory prefix and must never reach open(2) from
+ * agent tool arguments. */
+static bool
+path_has_dotdot (const char *path)
+{
+  const char *p = path;
+
+  while ((p = strstr (p, "..")) != NULL)
+    {
+      /* a real component: delimited by '/' (or the string ends) */
+      bool left = p == path || p[-1] == '/';
+      bool right = p[2] == '\0' || p[2] == '/';
+
+      if (left && right)
+        return true;
+      p += 2;
+    }
+  return false;
+}
+
 static int
 agent_exec_tool (struct orc_instio *io, struct orc_storage *st,
                  const char *name, const char *args_json, size_t args_len,
                  char *res, size_t res_cap)
 {
-  (void) io;        /* node reads go through the instance transport of
-                       the caller; only direct node reads use open(2) */
   (void) args_len;  /* args_json is NUL-terminated for the strstr scans */
   if (!in_allowlist (name))
     {
@@ -296,9 +315,17 @@ agent_exec_tool (struct orc_instio *io, struct orc_storage *st,
               node[i] = '\0';
             }
         }
-      if (node[0] != '/')
+      /* SECURITY: node_read must only read instance nodes of THIS
+       * engine's transport (io->base: the dir: directory or the
+       * node:/llm mount prefix) — the old check accepted ANY
+       * absolute path, i.e. an arbitrary file read.  ".." is
+       * rejected as well: it would escape the prefix. */
+      if (node[0] != '/' || path_has_dotdot (node)
+          || strncmp (node, io->base, strlen (io->base)) != 0)
         {
-          snprintf (res, res_cap, "{\"error\": \"node must be absolute\"}");
+          snprintf (res, res_cap,
+                    "{\"error\": \"node must be under the instance"
+                    " tree\"}");
           return -1;
         }
       {
@@ -348,6 +375,14 @@ agent_exec_tool (struct orc_instio *io, struct orc_storage *st,
         {
           snprintf (res, res_cap,
                     "{\"error\": \"web_get accepts http:// URLs only\"}");
+          return -1;
+        }
+      /* SECURITY: reject ".." — "/web/" + "../../etc/x" would make
+       * open(2) escape the /web mount (path traversal). */
+      if (path_has_dotdot (url + 7))
+        {
+          snprintf (res, res_cap,
+                    "{\"error\": \"web_get: path traversal refused\"}");
           return -1;
         }
       {
@@ -432,7 +467,12 @@ agent_exec_tool (struct orc_instio *io, struct orc_storage *st,
               data[i] = '\0';
             }
         }
-      if (strncmp (node, "/tmp/gnuai-agent/", 17) != 0)
+      /* SECURITY: the prefix check alone is NOT enough —
+       * "/tmp/gnuai-agent/../x" passes strncmp but open(2) resolves
+       * the ".." and writes OUTSIDE the sandbox (verified: arbitrary
+       * file write).  Reject any ".." component. */
+      if (strncmp (node, "/tmp/gnuai-agent/", 17) != 0
+          || path_has_dotdot (node))
         {
           snprintf (res, res_cap,
                     "{\"error\": \"node_write restricted to "
@@ -526,6 +566,37 @@ agent_read_state (struct orc_instio *io, struct orc_inst *inst,
       usleep (10000);   /* 10 ms, like the REPL busy-wait in main.c */
     }
   return len;
+}
+
+/* agent_json_escape — IN into OUT as the body of a JSON string,
+ * bounded by CAP and always NUL-terminated (same rules as the
+ * engine's json_escape; kept local so agent.c stays self-contained). */
+static void
+agent_json_escape (const char *in, char *out, size_t cap)
+{
+  size_t n = 0;
+
+  for (const unsigned char *p = (const unsigned char *) in;
+       *p != '\0' && n + 7 < cap; p++)
+    {
+      unsigned char c = *p;
+
+      switch (c)
+        {
+        case '"':  out[n++] = '\\'; out[n++] = '"';  break;
+        case '\\': out[n++] = '\\'; out[n++] = '\\'; break;
+        case '\n': out[n++] = '\\'; out[n++] = 'n';  break;
+        case '\r': out[n++] = '\\'; out[n++] = 'r';  break;
+        case '\t': out[n++] = '\\'; out[n++] = 't';  break;
+        default:
+          if (c < 0x20)
+            n += (size_t) snprintf (out + n, cap - n, "\\u%04x", c);
+          else
+            out[n++] = (char) c;
+          break;
+        }
+    }
+  out[n] = '\0';
 }
 
 int
@@ -843,15 +914,25 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
   {
     int w;
     size_t off = 0;
+    /* SECURITY: goal and answer are free-form strings (the goal comes
+     * from the command line, the answer from the LLM state text); both
+     * may contain quotes/newlines, so they MUST be JSON-escaped or
+     * the response line breaks (multi-line / invalid JSON).  Static:
+     * this runs under eng.lock and the engine thread has a small
+     * stack on Hurd. */
+    static char goal_esc[sizeof req->goal * 6];
+    static char answer_esc[1024 * 6];   /* answer is char[1024] */
 
+    agent_json_escape (req->goal, goal_esc, sizeof goal_esc);
+    agent_json_escape (answer, answer_esc, sizeof answer_esc);
     w = snprintf (slot + off, cap - off,
                   "{\"run_id\": %lld, \"state\": \"%s\", \"agent\": "
                   "{\"goal\": \"%s\", \"instance\": %d, \"fleet\": %d, "
                   "\"votes\": %d, \"turns\": %d, "
                   "\"budget\": %lld, \"spent\": %lld, "
                   "\"trace\": [%s], \"answer\": \"%s\"}}",
-                  run_id, state_str, req->goal, instance, fleet,
-                  winner_votes, turns, budget, spent, trace, answer);
+                  run_id, state_str, goal_esc, instance, fleet,
+                  winner_votes, turns, budget, spent, trace, answer_esc);
     if (w < 0 || (size_t) w >= cap)
       {
         /* trace too big for the slot: retry with a compact trace */
@@ -861,8 +942,8 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
                       "\"votes\": %d, \"turns\": %d, "
                       "\"budget\": %lld, \"spent\": %lld, "
                       "\"answer\": \"%s\"}}",
-                      run_id, state_str, req->goal, instance, fleet,
-                      winner_votes, turns, budget, spent, answer);
+                      run_id, state_str, goal_esc, instance, fleet,
+                      winner_votes, turns, budget, spent, answer_esc);
         if (w < 0 || (size_t) w >= cap)
           return (int) orc_response_invalid (slot, cap, ORC_INVALID_TOOLONG,
                                              "agent");

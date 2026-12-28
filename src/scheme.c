@@ -33,6 +33,10 @@ struct ssc
     size_t pos, len;
     char *arena;
     size_t cap, used;
+    int depth;                  /* SECURITY: recursion depth of s_value
+                                 * (only (quote v) recurses); a 64 KiB
+                                 * line of nested (quote ...) must not
+                                 * exhaust a small Hurd thread stack */
   };
 
 static void
@@ -373,7 +377,16 @@ s_value (struct ssc *sc)
       q = s_symbol (sc);
       if (q != NULL && strcmp (q, "quote") == 0)
         {
-          struct sval inner = s_value (sc);
+          struct sval inner;
+
+          /* SECURITY: cap the recursion — (quote (quote (quote …)))
+           * nests one s_value frame per level and a max-length line
+           * holds thousands of them. */
+          if (sc->depth >= 128)
+            return v;                   /* too deep: reject cleanly */
+          sc->depth++;
+          inner = s_value (sc);
+          sc->depth--;
 
           s_skip_ws (sc);
           if (s_next (sc) != ')')
@@ -809,6 +822,7 @@ orc_parse_scheme (const char *line, size_t len,
   sc.arena = scratch;
   sc.cap = scratch_cap;
   sc.used = 0;
+  sc.depth = 0;
 
   s_skip_ws (&sc);
   if (s_peek (&sc) == '\'' || s_peek (&sc) == '`')   /* '(c) or `(c) */

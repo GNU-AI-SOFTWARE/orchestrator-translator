@@ -42,9 +42,36 @@ orc_response_invalid (char *buf, size_t cap,
 {
   const char *r = detail != NULL && detail[0] != '\0'
                     ? detail : orc_invalid_reason (reason);
-  int n = snprintf (buf, cap, "{\"invalid\": \"%s\"}", r);
+  /* SECURITY: the detail is an input-derived key name and may contain
+   * a quote — escape it so the response stays one valid JSON line.
+   * The detail is bounded to 31 chars by set_detail, so 192 bytes
+   * cover the worst case (every char as \u00XX). */
+  char esc[192];
+  size_t n = 0;
 
-  return n < 0 || (size_t) n >= cap ? 0 : (size_t) n;
+  for (const unsigned char *p = (const unsigned char *) r;
+       *p != '\0' && n + 7 < sizeof esc; p++)
+    {
+      unsigned char c = *p;
+
+      switch (c)
+        {
+        case '"':  esc[n++] = '\\'; esc[n++] = '"';  break;
+        case '\\': esc[n++] = '\\'; esc[n++] = '\\'; break;
+        default:
+          if (c < 0x20)
+            n += (size_t) snprintf (esc + n, sizeof esc - n, "\\u%04x", c);
+          else
+            esc[n++] = (char) c;
+          break;
+        }
+    }
+  esc[n] = '\0';
+  {
+    int m = snprintf (buf, cap, "{\"invalid\": \"%s\"}", esc);
+
+    return m < 0 || (size_t) m >= cap ? 0 : (size_t) m;
+  }
 }
 
 size_t

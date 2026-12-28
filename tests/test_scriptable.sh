@@ -101,7 +101,9 @@ printf '%s' "$R" | grep -q '"version": "1994"' \
     || fail "spec must carry the ANSI 1994 version: $R"
 printf '%s' "$R" | grep -q 'lispworks.com/documentation/HyperSpec/Front/' \
     || fail "spec must carry the canonical HyperSpec url: $R"
-printf '%s' "$R" | grep -q '"COMMON-LISP (surnom CL)"' \
+# the package entry continues after the name ("COMMON-LISP (surnom CL)
+# — ~1000 symboles …"), so match the name without the closing quote
+printf '%s' "$R" | grep -q '"COMMON-LISP (surnom CL)' \
     || fail "spec must list the ANSI packages: $R"
 # ALL the features of the Common Lisp language documented by the ANSI
 # HyperSpec (CLHS chapters) and the reference books (CLtL2, PCL, ...).

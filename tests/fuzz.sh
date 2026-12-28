@@ -28,8 +28,20 @@ cat > "$TMPD/seed" <<'EOF'
 {"command": "shard", "model": "/root/m.nn", "shards": 3, "run": {"instances": 1, "topologies": ["4,6,5,3"], "input": [0.1, 0.2], "aggregate": "mean"}}
 {"command": "metrics"}
 {"command": "fetch", "url": "https://example.org/x"}
+{"command": "fetch_run", "url": "https://example.org/x", "run": {"instances": 1, "topologies": ["2,1"], "aggregate": "mean"}}
 {"command": "agent", "goal": "store then answer", "tools": ["db_insert", "status"], "max_turns": 4, "instance": 1}
 {"command": "agent", "goal": "x", "tools": ["shell"], "max_turns": 999}
+{"command": "agent", "goal": "vote", "fleet": 4, "budget": 65536}
+{"command": "canary", "model": "/root/m.nn", "previous": "/root/old.nn", "run": {"instances": 1, "topologies": ["2,1"], "input": [0.5], "aggregate": "mean"}}
+{"command": "scale", "target": 8}
+{"command": "autoscale", "enabled": true, "min": 1, "max": 16, "idle_timeout": 5}
+{"command": "spec", "name": "lisp"}
+{"command": "agents"}
+{"command": "cancel", "run_id": 2}
+{"command": "queue"}
+(run #:instances 2 #:topologies ("2,4,1") #:input (0.5 0.3) #:aggregate mean)
+(agent #:goal "g" #:tools (status) #:max-turns 2)
+(fetch "https://example.org/x")
 EOF
 
 python3 - "$TMPD" "$ITERS" "$DRV" <<'PYEOF'
