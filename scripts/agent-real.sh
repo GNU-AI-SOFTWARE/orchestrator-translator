@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org>
 #
-# agent-real.sh — démo « vrai LLM » : l'agent world-agent de
-# l'orchestrateur est branché sur le moteur d'inférence réel de GNU AI
-# (via scripts/llm-real.sh en mode dir:), puis on lui demande un
-# hello world en Python.
+# agent-real.sh — "real LLM" demo: the world-agent agent of the
+# orchestrator is plugged into the real GNU AI inference engine
+# (via scripts/llm-real.sh in dir: mode), then asked for a
+# Python hello world.
 #
 # usage: agent-real.sh "<goal>" [fleet] [max_turns]
-#   défaut: goal="écris un programme hello world en python", fleet=2, turns=3
+#   default: goal="écris un programme hello world en python", fleet=2, turns=3
 
 set -u
 
@@ -33,11 +33,11 @@ mkdir -p "$WORK/llms"
 : > "$WORK/orc.in"
 : > "$WORK/orc.out"
 
-# --- le VRAI LLM : moteur persistant + petit cache local ciblé ----------
-# L'agent de l'orchestrateur ne patiente que ~5 s par tour en mode dir: ;
-# le /reply du client retombe sinon sur un dump psql de 200k lignes (~30 s).
-# On force donc le cache local (INFERENCE_PSQL_DB bidon -> psql échoue vite)
-# avec un record hello world bien formé (input + gpt:).
+# --- the REAL LLM: persistent engine + small targeted local cache -------
+# The orchestrator's agent only waits ~5 s per turn in dir: mode;
+# otherwise the client's /reply falls back to a psql dump of 200k rows (~30 s).
+# So we force the local cache (dummy INFERENCE_PSQL_DB -> psql fails fast)
+# with a well-formed hello world record (input + gpt:).
 ENG_BIN=$SRC_ROOT/inference-translator/src/inference-translator
 mkdir -p "$WORK/engine"
 CACHE=$WORK/training.ndjson
@@ -53,7 +53,7 @@ rec = {"source_url": "hf://local/hello-python", "http_status": 200,
 open(sys.argv[1], "w").write(json.dumps(rec, ensure_ascii=False) + "\n")
 PYEOF
 export INFERENCE_TRAINING=$CACHE
-export INFERENCE_PSQL_DB=gnuai_bridge_none   # psql échoue -> cache local seul
+export INFERENCE_PSQL_DB=gnuai_bridge_none   # psql fails -> local cache only
 INFERENCE_TRAINING=$CACHE "$ENG_BIN" --root "$WORK/engine" >/dev/null 2>&1 &
 PIDS="$PIDS $!"
 sleep 1

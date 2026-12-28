@@ -14,21 +14,20 @@
 #include "contract.h"
 /*
  * ---------------------------------------------------------------------
- *  NOTE DU DÉVELOPPEUR (style Delannoy)
+ *  DEVELOPER NOTE (Delannoy style)
  * ---------------------------------------------------------------------
- *  Rôle de ce fichier : l'analyseur syntaxique du contrat JSON de
- *  /orchestrate.  Un seul passage, sans allocation, sur une ligne :
- *  on remplit une struct orc_request, et toute entrée douteuse produit
- *  une réponse "invalid" lisible avec la clé incriminée.
+ *  Role of this file: the syntactic parser of the /orchestrate JSON
+ *  contract.  A single pass, allocation-free, over one line:
+ *  we fill an orc_request struct, and any dubious input produces
+ *  a readable "invalid" response with the incriminated key.
  *
- *  Règles de robustesse (audit) :
- *    - tout entier est parsé par parse_ll() qui SATURÉ à LLONG_MAX :
- *      une chaîne de 30 chiffres ne doit jamais provoquer de
- *      dépassement signé (comportement indéterminé) ;
- *    - les champs numériques sont ensuite validés par plage
+ *  Robustness rules (audit):
+ *    - every integer is parsed by parse_ll() which SATURATES at
+ *      LLONG_MAX: a run of 30 digits must never trigger a
+ *      signed overflow (undefined behavior) ;
+ *    - numeric fields are then validated by range
  *      (target/min/max/idle_timeout/shards/run_id/...) ;
- *    - aucune copie dans un tampon fixe sans vérification préalable
- *      de la longueur.
+ *    - no copy into a fixed buffer without a prior length check.
  * ---------------------------------------------------------------------
  */
 #include "contract.h"
@@ -98,16 +97,16 @@ orc_parse (const char *line, size_t len,
   sc.err = 0;
 
   skip_ws (&sc);
-  /* Syntaxe Scheme/Lisp (S-expression R7RS) : une ligne qui commence
-   * par '(' — ou par '\'' (forme quotée '(commande)) — est lue par le
-   * lecteur scheme (mêmes commandes, mêmes mots-clés avec '#:').
-   * Retourne 0 si ce n'est pas du scheme. */
+  /* Scheme/Lisp syntax (R7RS S-expression): a line starting with
+   * '(' — or with the quoted form '(command) — is read by the
+   * scheme reader (same commands, same '#:' keywords).
+   * Returns 0 if it is not scheme. */
   if (peek (&sc) == '(' || peek (&sc) == '\'' || peek (&sc) == '`'
       || (peek (&sc) == '#' && sc.pos + 1 < sc.len && sc.s[sc.pos + 1] == '|'))
     {
       int r = orc_parse_scheme (line, len, scratch, scratch_cap, req);
       if (r != 0)
-        return;                     /* 1 = parsé, -1 = invalid rempli */
+        return;                     /* 1 = parsed, -1 = invalid filled */
     }
 
   skip_ws (&sc);

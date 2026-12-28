@@ -68,7 +68,7 @@ check '(cancel #:run_id 1)'                  ''
 check "'(status)"                            '"run_id":'
 check '(quote status)'                      '"run_id":'
 check "'(spec \"lisp\")"                     '"srfi_count": 75'
-check "(quote (spec))"                       '{"invalid": "quote"}'  # quote d'une liste: rejet propre
+check "(quote (spec))"                       '{"invalid": "quote"}'  # quote of a list: clean rejection
 
 # --- comments ----------------------------------------------------------
 check '; commentaire de ligne

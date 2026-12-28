@@ -8,107 +8,100 @@ General Public License as published by the Free Software Foundation,
 either version 3 of the License, or (at your option) any later version.
 -->
 
-# Orchestrator Translator — Projet et feuille de route
+# Orchestrator Translator — Project and roadmap
 
-`orchestrator-translator` est la **couche de coordination** de la pile
-GNU AI pour GNU/Hurd. Il ne fait aucun calcul neuronal lui-même : il
-démarre, pilote, supervise, compare et fusionne plusieurs instances de
-[neuron-translator](https://github.com/gnu-ai/neuron-translator), les
-alimente avec des données récupérées sur le Web via
-[httpfs-translator](https://github.com/gnu-ai/httpfs-translator) et
+`orchestrator-translator` is the **coordination layer** of the GNU AI
+stack for GNU/Hurd. It performs no neural computation itself: it
+starts, drives, supervises, compares and merges several instances of
+[neuron-translator](https://github.com/gnu-ai/neuron-translator), feeds
+them data fetched from the Web via
+[httpfs-translator](https://github.com/gnu-ai/httpfs-translator) and
 [inference-translator](https://github.com/gnu-ai/inference-translator),
-et archive données d'entraînement, résultats et historique dans
-PostgreSQL via
+and archives training data, results and history in PostgreSQL via
 [data-base-translator](https://github.com/gnu-ai/data-base-translator).
-L'utilisateur dialogue avec la pile par l'interface
-`inference-translator`, en local (fichiers POSIX) ou à travers une
-session SSH quand GNU AI tourne dans un datacenter ou un cluster
-local — l'orchestrateur, lui, ne voit jamais la différence.
+The user dialogues with the stack through the `inference-translator`
+interface, locally (POSIX files) or over an SSH session when GNU AI runs
+in a datacenter or a local cluster — the orchestrator never sees the
+difference.
 
-Licence : GPLv3 ou version ultérieure. Langage : C23, POSIX.1-2008,
-interfaces Hurd (`trivfs`/`netfs`).
+License: GPLv3 or later. Language: C23, POSIX.1-2008, Hurd interfaces
+(`trivfs`/`netfs`).
 
 ---
 
-## 1. Rôle et positionnement
+## 1. Role and positioning
 
-L'esprit Hurd est respecté : chaque responsabilité reste dans un
-translator dédié, l'orchestrateur ne fait que **coordonner**.
+The Hurd spirit is respected: each responsibility stays in a dedicated
+translator, the orchestrator only **coordinates**.
 
-| Composant | Responsabilité | Lien |
+| Component | Responsibility | Link |
 |---|---|---|
-| `orchestrator-translator` | coordination : scheduler, supervisor, evaluator, aggregator | ce dépôt |
-| `neuron-translator` | unité de calcul : réseau sigmoïde feedforward, piloté par POSIX | gnu-ai/neuron-translator |
-| `inference-translator` | interface de dialogue : prompts, trio JSON `request`/`status`/`result`, mode distant SSH | gnu-ai/inference-translator |
-| `httpfs-translator` | transport pur HTTP → système de fichiers (`content`, `headers`, `status`) | gnu-ai/httpfs-translator |
-| `data-base-translator` | persistance PostgreSQL : données d'entraînement, résultats, historique | gnu-ai/data-base-translator |
+| `orchestrator-translator` | coordination: scheduler, supervisor, evaluator, aggregator | this repo |
+| `neuron-translator` | compute unit: sigmoid feedforward network, driven over POSIX | gnu-ai/neuron-translator |
+| `inference-translator` | dialogue interface: prompts, trio JSON `request`/`status`/`result`, remote SSH mode | gnu-ai/inference-translator |
+| `httpfs-translator` | pure HTTP transport → filesystem (`content`, `headers`, `status`) | gnu-ai/httpfs-translator |
+| `data-base-translator` | PostgreSQL persistence: training data, results, history | gnu-ai/data-base-translator |
 
-### Définitions des quatre rôles de l'orchestrateur
+### Definitions of the orchestrator's four roles
 
-- **Scheduler (ordonnanceur)** : décide *quand* et *combien* d'instances
-  de `neuron-translator` exécutent une tâche, et *avec quels paramètres*
-  (topologie, configuration). Il démarre et arrête les instances
-  (montage de nœuds `settrans`, allocation des points de montage) et
-  répartit la charge entre elles.
-- **Supervisor (superviseur)** : surveille les instances en cours
-  d'exécution — détection de plantage, de non-réponse, de dépassement de
-  temps — et les redémarre ou les remplace. Il maintient l'état des
-  workers (libre, occupé, défaillant).
-- **Evaluator (évaluateur)** : compare les sorties des différentes
-  instances entre elles (divergence, accord, confiance) et, quand une
-  référence existe, par rapport à un résultat attendu. Il produit un
-  score par instance.
-- **Aggregator (agrégateur)** : à partir des sorties et des scores,
-  produit le résultat final : vote majoritaire, moyenne pondérée,
-  sélection du meilleur, ou fusion. C'est la seule sortie "officielle"
-  du système.
+- **Scheduler**: decides *when* and *how many* `neuron-translator`
+  instances run a task, and *with which parameters* (topology,
+  configuration). It starts and stops the instances (mounting
+  `settrans` nodes, allocating mount points) and spreads the load
+  across them.
+- **Supervisor**: monitors running instances — crash, no-response and
+  timeout detection — and restarts or replaces them. It keeps the
+  worker state (free, busy, failed).
+- **Evaluator**: compares the outputs of the different instances with
+  each other (divergence, agreement, confidence) and, when a reference
+  exists, against an expected result. It produces a per-instance score.
+- **Aggregator**: from the outputs and the scores, produces the final
+  result: majority vote, weighted mean, best pick, or fusion. It is the
+  only "official" output of the system.
 
 ---
 
-## 2. Fonctionnalités principales
+## 2. Main features
 
-1. **Multi-instanciation** : lancer N `neuron-translator` sur des
-   points de montage distincts (`/llm1`, `/llm2`, …) avec des topologies
-   et paramètres différents, à partir d'un simple descripteur de tâche.
-2. **Distribution des entrées** : envoyer le même vecteur d'entrée
-   (ou des lots différents) à chaque instance via les opérations POSIX
-   d'écriture.
-3. **Collecte et comparaison** : lire les sorties de chaque instance,
-   les horodatées, et les comparer (évaluateur).
-4. **Agrégation** : produire un résultat final pondéré ou voté.
-5. **Acquisition de données par le réseau** : une URL fournie *dans le
-   prompt* est extraite par `inference-translator` (requête `request`
-   lue dans `/inference/request`), le contenu est lu
-   via `httpfs-translator` (`/web/<chemin>/content`), sans que
-   l'orchestrateur n'interprète lui-même du HTML ni ne gère de socket.
-6. **Persistance PostgreSQL** : les données d'entraînement récupérées
-   sur le net, les paramètres de chaque exécution, les sorties brutes,
-   les scores et les décisions d'agrégation sont écrits via
-   `data-base-translator`.
-7. **Interface translator** : l'orchestrateur est lui-même un
-   translator monté (par ex. `/orchestrate`), pilotable par des
-   commandes POSIX et interrogeable (`cat`) : `/orchestrate/status`
-   (suivi de l'exécution) et `/orchestrate/result` (résultat final) —
-   les types 2 et 3 du trio JSON consommés par l'interface
-   `inference`.
+1. **Multi-instantiation**: launch N `neuron-translator` on distinct
+   mount points (`/llm1`, `/llm2`, …) with different topologies and
+   parameters, from a simple task descriptor.
+2. **Input distribution**: send the same input vector (or different
+   batches) to each instance via POSIX write operations.
+3. **Collection and comparison**: read each instance's output,
+   timestamped, and compare them (evaluator).
+4. **Aggregation**: produce a final weighted or voted result.
+5. **Network data acquisition**: a URL given *in the prompt* is
+   extracted by `inference-translator` (the `request` query read from
+   `/inference/request`), the content is read via `httpfs-translator`
+   (`/web/<path>/content`), without the orchestrator itself parsing HTML
+   or handling sockets.
+6. **PostgreSQL persistence**: the training data fetched from the net,
+   the parameters of each execution, the raw outputs, the scores and
+   the aggregation decisions are written via `data-base-translator`.
+7. **Translator interface**: the orchestrator is itself a mounted
+   translator (e.g. `/orchestrate`), drivable with POSIX commands and
+   queryable (`cat`): `/orchestrate/status` (execution tracking) and
+   `/orchestrate/result` (final result) — types 2 and 3 of the trio
+   JSON consumed by the `inference` interface.
 
 ---
 
-## 3. Architecture et flux de données
+## 3. Architecture and data flow
 
-### 3.1 Vue d'ensemble
+### 3.1 Overview
 
 ```
-                    prompt (texte + URL)
+                    prompt (text + URL)
                             │
                             ▼
                 ┌───────────────────────┐
-                │  inference-translator │  extraction prompt/URL
+                │  inference-translator │  prompt/URL extraction
                 └──────────┬────────────┘
                            │  /inference/request
                            ▼
                 ┌───────────────────────┐
-                │   httpfs-translator   │  transport HTTP → fichiers
+                │   httpfs-translator   │  HTTP transport → files
                 └──────────┬────────────┘
                            │  /web/.../content
                            ▼
@@ -121,342 +114,319 @@ translator dédié, l'orchestrateur ne fait que **coordonner**.
             ▼               ▼              ▼
       /llm1 … /llmN   data-base-      /orchestrate/status
       neuron-         translator      /orchestrate/result
-      translator      PostgreSQL      (interface inference)
+      translator      PostgreSQL      (inference interface)
 ```
 
-### 3.2 Flux nominal d'une requête
+### 3.2 Nominal request flow
 
-1. Un prompt contenant une ou plusieurs URL est soumis à
-   `inference-translator` (par ex. `echo "résume https://…" |
+1. A prompt containing one or more URLs is submitted to
+   `inference-translator` (e.g. `echo "summarize https://…" |
    tee /inference/prompt`).
-2. `inference-translator` expose la requête structurée (type 1,
-   `request` : prompt, tâche, URL, paramètres) dans
-   `/inference/request` ; l'orchestrateur la lit.
-3. L'orchestrateur monte (ou réutilise) une instance `httpfs` avec
-   l'URL de base et lit `/web/.../content` et `/web/.../status`.
-   Un statut autre que `200` n'est pas une erreur POSIX : c'est à
-   l'orchestrateur de décider de la politique (réessai, autre URL,
-   abandon).
-4. Le contenu récupéré est normalisé en vecteurs d'entrée et archivé
-   comme donnée d'entraînement via `data-base-translator`.
-5. Le scheduler démarre ou sélectionne N instances de
-   `neuron-translator` avec des paramètres différents, leur envoie
-   les entrées, le supervisor surveille leur exécution.
-6. L'evaluator compare les sorties, l'aggregator produit le résultat
-   final.
-7. Exécution, sorties et décision sont archivés dans PostgreSQL ;
-   le résultat final est lisible dans `/orchestrate/result` (type 3),
-   et l'interface `inference` suit l'exécution en streaming via
+2. `inference-translator` exposes the structured query (type 1,
+   `request`: prompt, task, URL, parameters) in
+   `/inference/request`; the orchestrator reads it.
+3. The orchestrator mounts (or reuses) an `httpfs` instance with the
+   base URL and reads `/web/.../content` and `/web/.../status`. A
+   status other than `200` is not a POSIX error: it is up to the
+   orchestrator to decide the policy (retry, other URL, give up).
+4. The fetched content is normalized into input vectors and archived as
+   training data via `data-base-translator`.
+5. The scheduler starts or selects N `neuron-translator` instances
+   with different parameters, sends them the inputs; the supervisor
+   monitors their execution.
+6. The evaluator compares the outputs, the aggregator produces the
+   final result.
+7. Execution, outputs and decision are archived in PostgreSQL; the
+   final result is readable in `/orchestrate/result` (type 3), and the
+   `inference` interface streams the execution via
    `/orchestrate/status` (type 2).
 
-### 3.3 Contrats d'interface (principe clé)
+### 3.3 Interface contracts (key principle)
 
-Chaque interaction passe par le système de fichiers, jamais par des
-sockets ni des API propriétaires. Les contrats suivants sont gelés dès
-la phase 0 pour que les phases ultérieures n'invalident pas le code
-existant :
+Every interaction goes through the filesystem, never through sockets or
+proprietary APIs. The following contracts are frozen from phase 0 so that
+later phases do not invalidate existing code:
 
-| Contract | Échange |
+| Contract | Exchange |
 |---|---|
-| `orchestrator → neuron` | `write` de la topologie, puis `write` du vecteur d'entrée ; `read` de la sortie. Conforme à l'interface actuelle de `neuron-translator`. |
-| `orchestrator → httpfs` | `settrans` d'un nœud avec l'URL de base ; `read` de `…/content`, `…/headers`, `…/status`. |
-| `orchestrator → inference` | `read` de la requête structurée `/inference/request` (type 1 : URL, tâche, paramètres) ; c'est l'utilisateur qui soumet le prompt, jamais l'orchestrateur. |
-| `inference → orchestrator` | `read` de `/orchestrate/status` (type 2) et `/orchestrate/result` (type 3) par l'interface `inference` ; elle n'écrit jamais dans l'orchestrateur. |
-| `orchestrator → database` | `write` des enregistrements (données d'entraînement, exécutions, résultats) ; `read` des requêtes (jeux d'entraînement, historique). Schéma SQL défini en phase 0. |
-| `utilisateur → orchestrator` | `write` de commandes (`run`, `status`, `set …`) ; `read` de l'état (`status`) et du résultat (`result`). |
+| `orchestrator → neuron` | topology `write`, then input-vector `write`; output `read`. Conformant to `neuron-translator`'s current interface. |
+| `orchestrator → httpfs` | `settrans` of a node with the base URL; `read` of `…/content`, `…/headers`, `…/status`. |
+| `orchestrator → inference` | `read` of the structured query `/inference/request` (type 1: URL, task, parameters); the user submits the prompt, never the orchestrator. |
+| `inference → orchestrator` | `read` of `/orchestrate/status` (type 2) and `/orchestrate/result` (type 3) by the `inference` interface; it never writes to the orchestrator. |
+| `orchestrator → database` | `write` of records (training data, executions, results); `read` of queries (training sets, history). SQL schema defined in phase 0. |
+| `user → orchestrator` | `write` of commands (`run`, `status`, `set …`); `read` of the state (`status`) and the result (`result`). |
 
-Le **trio JSON** `request`/`status`/`result` est gelé en phase 0 avec
-`inference-translator` : en local, ce sont des fichiers
-(`/inference/request`, `/orchestrate/status`, `/orchestrate/result`) ;
-en mode distant (datacenter/cluster), l'IHM les transporte par une
-session SSH. L'orchestrateur ne voit jamais la différence : il ne
-connaît que les fichiers.
+The **trio JSON** `request`/`status`/`result` is frozen in phase 0 with
+`inference-translator`: locally they are files
+(`/inference/request`, `/orchestrate/status`, `/orchestrate/result`); in
+remote mode (datacenter/cluster) the UI carries them over an SSH session.
+The orchestrator never sees the difference: it only knows files.
 
 ---
 
-## 4. Décisions de conception (réponses aux points en suspens)
+## 4. Design decisions (answers to open points)
 
-### Faut-il modifier `neuron-translator` ?
+### Should `neuron-translator` be modified?
 
-Non pour le MVP. Son interface POSIX (écrire la topologie, écrire
-l'entrée, lire la sortie) suffit à l'orchestrateur, qui n'a pas besoin
-d'être "appelé" par le neurone : c'est lui qui interroge. Deux
-ajouts pourront être demandés *plus tard*, sans casser le contrat :
+Not for the MVP. Its POSIX interface (write the topology, write the
+input, read the output) is enough for the orchestrator, which does not
+need to be "called" by the neuron: it is the one that queries. Two
+additions may be requested *later*, without breaking the contract:
 
-- un fichier `stats` lisible (compteurs de passes, erreurs) pour
-  aider l'evaluator ;
-- la possibilité de fixer/lire la graine des poids initiaux, pour la
-  reproductibilité des expériences archivées.
+- a readable `stats` file (pass counters, errors) to help the evaluator;
+- the ability to set/read the seed of the initial weights, for the
+  reproducibility of archived experiments.
 
-Le principe reste : `neuron-translator` est une unité de calcul sans
-connaissance de l'orchestrateur.
+The principle remains: `neuron-translator` is a compute unit with no
+knowledge of the orchestrator.
 
-### Ne pas prévoir la base de données dès le départ n'est-il risqué ?
+### Is it risky not to plan the database from the start?
 
-Oui — aussi la décision inverse est prise : **PostgreSQL est intégré dès
-le MVP** (phase 1). Chaque exécution est persistée dès la première
-ligne de code fonctionnel : plus aucun chemin "sans BDD" ne pourra se
-creuser. Pour que l'intégration ne fige pas l'architecture, la
-persistance passe par une interface unique (`storage_write` /
-`storage_read`) :
+Yes — so the opposite decision is taken: **PostgreSQL is integrated from
+the MVP** (phase 1). Every execution is persisted from the first line of
+working code: no "without DB" path can ever grow. So that the integration
+does not freeze the architecture, persistence goes through a single
+interface (`storage_write` / `storage_read`):
 
-- l'implémentation **par défaut** s'appuie sur `data-base-translator`
-  (contrat de la phase 0, schéma de la section 6) ;
-- une implémentation **en mémoire** existe uniquement pour les tests
-  unitaires sans serveur PostgreSQL — jamais en production.
+- the **default** implementation relies on `data-base-translator` (phase 0
+  contract, schema of section 6);
+- an **in-memory** implementation exists only for unit tests without a
+  PostgreSQL server — never in production.
 
-Si `data-base-translator` n'est pas encore prêt, la phase 1 démarre
-avec son périmètre minimal (création du schéma + écriture de `runs` et
-`run_instances`) ; l'orchestrateur, lui, est écrit directement contre
-le contrat, sans stub temporaire à remplacer plus tard.
+If `data-base-translator` is not ready yet, phase 1 starts with its minimal
+scope (schema creation + writing `runs` and `run_instances`); the
+orchestrator, for its part, is written directly against the contract,
+with no temporary stub to replace later.
 
-### Que faut-il savoir du mode distant (datacenter/cluster) ?
+### What must be known about remote mode (datacenter/cluster)?
 
-Rien. La pile peut tourner dans un datacenter ou un cluster local ;
-l'IHM de l'utilisateur s'y connecte par SSH avec une clé nominative
-(registre servi par `data-base-translator`). L'orchestrateur n'est
-pas concerné : il ne voit que des fichiers locaux (`/inference`,
-`/llm<N>`, `/db`, `/orchestrate`), n'écoute sur aucun port, ne gère
-ni clé ni chiffrement. Sa seule obligation est de respecter le trio
-JSON gelé — servir `status` et `result` en `read` propre et complet —
-pour que l'interface puisse suivre une exécution et lire le résultat
-en streaming, en local comme à distance.
+Nothing. The stack can run in a datacenter or a local cluster; the user's
+UI connects there over SSH with a nominative key (registry served by
+`data-base-translator`). The orchestrator is not involved: it only sees
+local files (`/inference`, `/llm<N>`, `/db`, `/orchestrate`), listens on
+no port, manages no key or encryption. Its only obligation is to honor
+the frozen trio JSON — serve `status` and `result` as a clean, complete
+`read` — so the interface can stream an execution and read the result,
+locally and remotely alike.
 
-### Politique d'agrégation initiale
+### Initial aggregation policy
 
-Le MVP implémente le vote majoritaire (sorties discrètes) et la
-moyenne pondérée uniforme (sorties réelles). Les pondérations appris
-par l'evaluator (score des instances) arrivent en phase 5.
+The MVP implements majority voting (discrete outputs) and uniform
+weighted mean (real outputs). The weights learned by the evaluator
+(instance scores) arrive in phase 5.
 
-### Le mode cluster dès la phase 3 — mais pas dès la phase 1
+### Cluster mode from phase 3 — but not from phase 1
 
-Le MVP (phase 1) reste volontairement mono-machine pour valider
-les contrats sans bruit supplémentaire. Mais dès la phase 3 —
-premier pipeline complet "prompt → URL → contenu → N réseaux →
-résultat" — les instances de `neuron-translator` peuvent tourner
-sur des nœuds Hurd **distants** (cluster de 2 à 5 machines), via
-SSH. Le placement n'est pas arbitraire : la phase 3 est le
-premier moment où l'orchestrateur manipule N instances
-simultanément, et c'est précisément là que des hypothèses
-mono-machine pourraient s'incruster dans le scheduler et le
-supervisor. Faire le cluster à ce moment évite de construire
-des hypothèses de topologie qu'il faudrait défaire ensuite.
+The MVP (phase 1) deliberately stays single-machine to validate the
+contracts without extra noise. But from phase 3 — the first complete
+"prompt → URL → content → N networks → result" pipeline — the
+`neuron-translator` instances can run on **remote** Hurd nodes (a cluster
+of 2 to 5 machines), over SSH. Placement is not arbitrary: phase 3 is
+the first moment when the orchestrator handles N instances simultaneously,
+and that is precisely where single-machine assumptions could creep into the
+scheduler and the supervisor. Doing the cluster at that point avoids
+building topology assumptions that would later have to be undone.
 
-Les contrats ne changent pas : `/llm<N>` et le trio JSON restent
-identiques, seule la localisation des instances varie — le
-failover d'un nœud à l'autre est une opération du supervisor,
-persistée comme un incident. Ce choix colle aussi à l'état
-d'Hurd : SMP dans GNU Mach étant expérimental, N nœuds modestes
-sont la bonne répartition dès aujourd'hui. L'authentification
-reste minimale en phase 3 (clés SSH système) ; le mode distant
-complet (registre nominatif révocable, serveur par session)
-reste en phase 5 côté `inference-translator`.
+The contracts do not change: `/llm<N>` and the trio JSON stay identical,
+only the location of the instances varies — failover from one node to
+another is a supervisor operation, persisted as an incident. This choice
+also matches Hurd's state: with SMP in GNU Mach still experimental, N
+modest nodes are the right distribution today. Authentication stays
+minimal in phase 3 (system SSH keys); the full remote mode (revocable
+nominative registry, per-session server) remains phase 5 on the
+`inference-translator` side.
 
 ---
 
 ## 5. Phases
 
-Chaque phase a un livrable, des critères d'acceptation et une
-dépendance explicite sur la précédente. La phase 3 dépend en outre
-des phases 0–1 d'`inference-translator` (translator `/inference` et
-requête structurée).
+Each phase has a deliverable, acceptance criteria and an explicit
+dependency on the previous one. Phase 3 additionally depends on phases
+0–1 of `inference-translator` (the `/inference` translator and the
+structured query).
 
-### Phase 0 — Spécification et contrats (avant tout code)
+### Phase 0 — Specification and contracts (before any code)
 
-- Gel des contrats d'interface de la section 3.3.
-- Format du descripteur de tâche (JSON simple en ligne) :
+- Freeze of the interface contracts of section 3.3.
+- Task descriptor format (single-line JSON):
   `{ "instances": 3, "topologies": ["10,20,5", "10,30,5", "10,20,10"],
      "input": [0.5, 0.3, …], "aggregate": "majority" }`.
-- Schéma PostgreSQL (voir section 6) : gelé ici, **utilisé dès la
-  phase 1**.
-- Couche stockage : interface unique `storage_write`/`storage_read`,
-  backend `data-base-translator` par défaut, backend mémoire réservé
-  aux tests.
-- Convention des points de montage : `/llm<N>`, `/web`, `/inference`,
-  `/db`, `/orchestrate`.
-- Gel du trio JSON `request`/`status`/`result` avec
-  `inference-translator` et des nœuds `/orchestrate/status` et
-  `/orchestrate/result` que l'interface lit en streaming.
-- **Livrable** : `SPEC.md` + squelette de code compilable.
-- **Acceptation** : revue des contrats avec les dépôts voisins,
-  notamment le périmètre minimal de `data-base-translator` (création du
-  schéma + écriture) requis pour la phase 1, et revue croisée du trio
-  JSON et des nœuds `/orchestrate/{status,result}` avec
-  `inference-translator`.
-
-### Phase 1 — MVP : orchestration de base avec persistance PostgreSQL
-
-- Scheduler : démarrer/arrêter N `neuron-translator` sur `/llm1…
-  /llmN` avec des topologies différentes.
-- Distribution d'un vecteur d'entrée à toutes les instances, collecte
-  des sorties.
-- Aggregator : vote majoritaire et moyenne uniforme.
-- Translator `/orchestrate` minimal : `run` (lancer un descripteur de
-  tâche), `status`, `result` — ces deux derniers nœuds servent le trio
-  JSON (types 2 et 3) consommé par l'interface `inference`.
-- **Persistance dès la première exécution** : chaque `run`
-  (descripteur, date, stratégie) et chaque `run_instances`
-  (topologie, entrée, sortie, statut, score) est écrit dans
-  PostgreSQL via `data-base-translator`.
-- **Livrable** : `orchestrator-translator` compilable sous Hurd, testé
-  avec 2 et 8 instances, données visibles dans PostgreSQL.
-- **Acceptation** : une exécution complète sur Debian GNU/Hurd
-  (VM QEMU), `make check` vert, et la trace de l'exécution
-  retrouvée dans les tables `runs`/`run_instances`.
-
-### Phase 2 — Supervisor et parallelisme
-
-- Surveillance des instances : détection de non-réponse (timeout),
-  redémarrage, journal des défaillances — chaque incident est
-  persisté dans la table `incidents` dès sa détection.
-- Exécution parallèle de plusieurs tâches ; file d'attente de
-  descripteurs.
-- Limites de ressources : nombre max d'instances simultanées.
-- **Livrable** : supervisor opérationnel + tests de défaillance
-  (instance tuée en cours de tâche, instance lente), incidents
-  visibles dans PostgreSQL.
-- **Acceptation** : une tâche survit à la perte d'une instance et
-  rend quand même un résultat agrégé ; l'incident et le résultat
-  coexistent dans la base.
-
-### Phase 3 — Acquisition réseau : inference + httpfs
-
-- Lecture de la requête structurée `/inference/request` (type 1) via
-  `inference-translator` ; extraction des URL.
-- Montage dynamique de `httpfs` sur l'URL, lecture de `content` et
-  `status`, gestion des cas non-200 (politique : réessai, saut,
-  abandon documenté).
-- Transformation du contenu récupéré en vecteurs d'entrée
-  (tokenisation minimale, normalisation).
-- Chaque contenu récupéré est archivé comme donnée d'entraînement
-  dans `training_data` (URL, statut HTTP, contenu, empreinte
-  SHA-256 anti-doublon) **avant** d'être utilisé.
-- **Mode cluster dès cette phase** : l'orchestrateur peut lancer
-  les instances de `neuron-translator` sur des nœuds Hurd
-  **distants** (cluster de 2 à 5 machines) via SSH — `/llm1`…`/llmN`
-  sont répartis sur les nœuds, et le supervisor bascule une
-  instance tombée sur un autre nœud, l'incident étant persisté.
-  Authentification minimale par clés SSH système en phase 3 ; le
-  mode distant complet (serveur par session, registre des clés
-  nominatives) reste approfondi en phase 5 côté
-  `inference-translator`.
-- **Livrable** : une tâche complète "prompt → URL → contenu →
-  N réseaux → résultat agrégé", données d'entraînement persistées.
-- **Acceptation** : démonstration de bout en bout avec une URL réelle
-  et une URL volontairement en erreur (404) ; les deux traces
-  (contenu et 404) sont dans `training_data`. La même
-  démonstration tourne sur un cluster de **deux nœuds Hurd**
-  au minimum : au moins une instance de `neuron-translator` sur
-  un nœud distant, et un redémarrage après perte d'instance
-  sur l'autre nœud.
-
-### Phase 4 — Rejouabilité : lecture et requêtes dans la base
-
-- Relecture des jeux d'entraînement archivés pour rejouer une tâche
-  sans re-télécharger.
-- Rejeu d'une exécution : mêmes descripteurs, mêmes entrées,
-  comparaison des nouvelles sorties avec les sorties historisées.
-- Historique consultable : performances par topologie à partir des
-  `run_instances` persistés depuis la phase 1.
-- **Livrable** : commandes `replay` et `history` du translator
+- PostgreSQL schema (see section 6): frozen here, **used from phase 1**.
+- Storage layer: single `storage_write`/`storage_read` interface,
+  `data-base-translator` backend by default, memory backend reserved
+  for tests.
+- Mount-point convention: `/llm<N>`, `/web`, `/inference`, `/db`,
   `/orchestrate`.
-- **Acceptation** : rejouer une tâche de la phase 3 à partir des
-  données archivées uniquement (réseau coupé).
+- Freeze of the trio JSON `request`/`status`/`result` with
+  `inference-translator` and of the `/orchestrate/status` and
+  `/orchestrate/result` nodes that the interface reads in streaming.
+- **Deliverable**: `SPEC.md` + compilable code skeleton.
 
-### Phase 5 — Evaluator avancé et boucle d'amélioration
+### Phase 1 — MVP: basic orchestration with PostgreSQL persistence
 
-- Scores par instance (accord inter-instances, comparaison à la
-  référence), pondération de l'agrégation par score.
-- Sélection automatique de topologies : conserver les configurations
-  qui performent, en réessayer d'autres.
-- Statistiques demandées à `neuron-translator` (fichier `stats`,
-  graine) si les ajouts prévus en section 4 sont réalisés.
-- **Livrable** : agrégation pondérée apprise.
-- **Acceptation** : sur un jeu de test étiqueté, la sortie agrégée
-  pondérée bat la moyenne uniforme.
+- Scheduler: start/stop N `neuron-translator` on `/llm1…
+  /llmN` with different topologies.
+- Distribution of an input vector to all instances, output collection.
+- Aggregator: majority vote and uniform mean.
+- Minimal `/orchestrate` translator: `run` (launch a task descriptor),
+  `status`, `result` — the last two nodes serve the trio JSON (types 2
+  and 3) consumed by the `inference` interface.
+- **Persistence from the first execution**: every `run` (descriptor,
+  date, strategy) and every `run_instances` (topology, input, output,
+  status, score) is written to PostgreSQL via `data-base-translator`.
+- **Deliverable**: `orchestrator-translator` compilable under Hurd,
+  tested with 2 and 8 instances, data visible in PostgreSQL.
+- **Acceptance**: a full execution on Debian GNU/Hurd (QEMU VM),
+  `make check` green, and the execution trace found in the
+  `runs`/`run_instances` tables.
 
-### Phase 6 — Durcissement, tests, CI
+### Phase 2 — Supervisor and parallelism
 
-- Suite de tests déterministes (serveur HTTP embarqué sur boucle
-  locale, comme `httpfs-translator`), tests de charge (100+ instances).
-- CI sous QEMU GNU/Hurd, pilotée par le sandbox
-  [gnu-ai/mistral-vm-debian-hurd](https://github.com/gnu-ai/mistral-vm-debian-hurd).
-- Documentation utilisateur et architecture (`docs/architecture.md`).
-- **Livrable** : version 1.0.
+- Instance monitoring: no-response detection (timeout), restart, failure
+  log — each incident is persisted in the `incidents` table as soon as it
+  is detected.
+- Parallel execution of several tasks; descriptor queue.
+- Resource limits: max number of simultaneous instances.
+- **Deliverable**: operational supervisor + failure tests (instance
+  killed mid-task, slow instance), incidents visible in PostgreSQL.
+- **Acceptance**: a task survives the loss of one instance and still
+  returns an aggregated result; the incident and the result coexist in
+  the database.
 
-### Phase 7 — Boucle d'apprentissage distribué et cluster de production (post-v1.0)
+### Phase 3 — Network acquisition: inference + httpfs
 
-- Pondérations d'agrégation apprises par l'évaluateur à partir de
-  l'historique `run_instances` (phase 4), persistées et versionnées
-  dans PostgreSQL : l'agrégation pondérée de la phase 5 devient un
-  état du système, pas un calcul jetable.
-- Sélection automatique de topologies : les configurations qui
-  performent sont conservées et privilégiées, les autres réessayées.
-- Cluster de production : instances `neuron-translator` sur des nœuds
-  Hurd distants (2 à 5 machines) via SSH ; le superviseur détecte la
-  perte d'un nœud, persiste l'`incident` et bascule sur les instances
-  restantes.
-- Supervision temps réel : commande `watch` sur `/orchestrate` (état
-  des instances, compteurs, dernières exécutions, incidents récents),
-  lisible en POSIX pur, un curseur par lecteur.
-- **Livrable** : orchestrateur de production, version 1.1.
-- **Acceptation** : sur un jeu étiqueté, l'agrégation pondérée apprise
-  bat la moyenne uniforme ; cluster 2–5 nœuds avec failover automatique
-  d'un nœud ; `watch` répond en lecture seule sans état global partagé.
+- Read the structured query `/inference/request` (type 1) via
+  `inference-translator`; extract the URLs.
+- Dynamic mounting of `httpfs` on the URL, read `content` and `status`,
+  handle non-200 cases (policy: retry, skip, documented give-up).
+- Transform the fetched content into input vectors (minimal
+  tokenization, normalization).
+- Each fetched content is archived as training data in `training_data`
+  (URL, HTTP status, content, SHA-256 anti-duplicate fingerprint)
+  **before** being used.
+- **Cluster mode from this phase**: the orchestrator can launch
+  `neuron-translator` instances on **remote** Hurd nodes (a cluster of
+  2 to 5 machines) over SSH — `/llm1`…`/llmN` are spread across the
+  nodes, and the supervisor fails a dropped instance over to another
+  node, the incident being persisted. Minimal authentication by system
+  SSH keys in phase 3; the full remote mode (per-session server,
+  nominative key registry) is further developed in phase 5 on the
+  `inference-translator` side.
+- **Deliverable**: a complete "prompt → URL → content →
+  N networks → aggregated result" task, training data persisted.
+- **Acceptance**: end-to-end demonstration with a real URL and a
+  deliberately failing URL (404); both traces (content and 404) are
+  in `training_data`. The same demonstration runs on a cluster of
+  **two Hurd nodes** at minimum: at least one `neuron-translator`
+  instance on a remote node, and a restart after instance loss on the
+  other node.
 
-### Phase 8 — GNU AI se comporte comme un LLM (bout en bout)
+### Phase 4 — Replayability: reads and queries in the database
 
-- Toute écriture sur `/inference/prompt` produit une **réponse calculée
-  par les neurones** : la requête `request` (type 1) est lue, le prompt
-  (plus `params.context` quand `grounded` est vrai) est vectorisé et
-  distribué aux `/llm1…N`, les sections `Output:` sont agrégées (vote
-  majoritaire / moyenne, phase 1) et servies dans `/orchestrate/result`
-  (type 3) avec les citations `sources` exigées quand `grounded`.
-- Le client `inference` affiche cette réponse comme celle d'un LLM :
-  `/submit` → spinner → `result` avec `source_url` + checksum
-  vérifiables dans `/db/training_data/<id>` ; `grounded: "empty"` quand
-  aucun extrait de `/db` ne correspond — jamais d'hallucination
-  silencieuse.
-- Démo de bout en bout dans la VM Hurd :
-  `python3 /root/launch_inference.py` monte `/db`, `/orchestrate`
-  (+ `/llm1…N`), `/inference`, `/web`, puis ouvre le client.
-- **Livrable** : pile complète démarrée dans la VM QEMU
-  (mistral-vm-debian-hurd), `make check` vert partout.
-- **Acceptation** : dans la VM, `echo "…" | tee /inference/prompt` puis
-  `cat /orchestrate/result` rend une réponse de neurone ancrée, relisible
-  en POSIX pur.
-- **Dépend de** : phases 3–5 + inference phases 9–10,12 + data-base
+- Re-read archived training sets to replay a task without re-downloading.
+- Replay of an execution: same descriptors, same inputs, comparison of
+  the new outputs with the historized outputs.
+- Queryable history: performance per topology from the `run_instances`
+  persisted since phase 1.
+- **Deliverable**: `replay` and `history` commands of the
+  `/orchestrate` translator.
+- **Acceptance**: replay a phase 3 task from the archived data only
+  (network off).
+
+### Phase 5 — Advanced evaluator and improvement loop
+
+- Per-instance scores (inter-instance agreement, comparison to the
+  reference), aggregation weighting by score.
+- Automatic topology selection: keep the configurations that perform,
+  retry others.
+- Statistics requested from `neuron-translator` (`stats` file, seed) if
+  the additions planned in section 4 are made.
+- **Deliverable**: learned weighted aggregation.
+- **Acceptance**: on a labeled test set, the weighted aggregated output
+  beats the uniform mean.
+
+### Phase 6 — Hardening, tests, CI
+
+- Deterministic test suite (HTTP server embedded on the loopback, like
+  `httpfs-translator`), load tests (100+ instances).
+- CI under QEMU GNU/Hurd, driven by the
+  [gnu-ai/mistral-vm-debian-hurd](https://github.com/gnu-ai/mistral-vm-debian-hurd)
+  sandbox.
+- User and architecture documentation (`docs/architecture.md`).
+- **Deliverable**: version 1.0.
+
+### Phase 7 — Distributed learning loop and production cluster (post-v1.0)
+
+- Aggregation weights learned by the evaluator from the `run_instances`
+  history (phase 4), persisted and versioned in PostgreSQL: the
+  weighted aggregation of phase 5 becomes a state of the system, not a
+  throwaway computation.
+- Automatic topology selection: the configurations that perform are
+  kept and favored, the others retried.
+- Production cluster: `neuron-translator` instances on remote Hurd nodes
+  (2 to 5 machines) over SSH; the supervisor detects the loss of a
+  node, persists the `incident` and fails over to the remaining
+  instances.
+- Real-time supervision: `watch` command on `/orchestrate` (instance
+  state, counters, latest executions, recent incidents), readable in
+  pure POSIX, one cursor per reader.
+- **Deliverable**: production orchestrator, version 1.1.
+- **Acceptance**: on a labeled set, the learned weighted aggregation
+  beats the uniform mean; 2–5 node cluster with automatic node
+  failover; `watch` answers read-only without shared global state.
+
+### Phase 8 — GNU AI behaves like an LLM (end to end)
+
+- Any write to `/inference/prompt` produces a **response computed by the
+  neurons**: the `request` query (type 1) is read, the prompt (plus
+  `params.context` when `grounded` is true) is vectorized and
+  distributed to `/llm1…N`, the `Output:` sections are aggregated
+  (majority vote / mean, phase 1) and served in `/orchestrate/result`
+  (type 3) with the `sources` citations required when `grounded`.
+- The `inference` client displays this response like an LLM's: `/submit` →
+  spinner → `result` with `source_url` + checksum verifiable in
+  `/db/training_data/<id>`; `grounded: "empty"` when no `/db` excerpt
+  matches — never a silent hallucination.
+- End-to-end demo in the Hurd VM: `python3 /root/launch_inference.py`
+  mounts `/db`, `/orchestrate` (+ `/llm1…N`), `/inference`, `/web`, then
+  opens the client.
+- **Deliverable**: full stack started in the QEMU VM
+  (mistral-vm-debian-hurd), `make check` green everywhere.
+- **Acceptance**: in the VM, `echo "…" | tee /inference/prompt` then
+  `cat /orchestrate/result` returns a grounded neuron response, readable
+  in pure POSIX.
+- **Depends on**: phases 3–5 + inference phases 9–10,12 + data-base
   phase 3,7.
 
 ---
 
-## 6. Schéma PostgreSQL (gelé en phase 0, utilisé dès la phase 1)
+## 6. PostgreSQL schema (frozen in phase 0, used from phase 1)
 
 ```sql
--- Données d'entraînement récupérées sur le net
+-- Training data fetched from the net
 CREATE TABLE training_data (
     id          BIGSERIAL PRIMARY KEY,
     source_url  TEXT NOT NULL,
     fetched_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     http_status INT,
     content     TEXT NOT NULL,
-    checksum    CHAR(64) NOT NULL UNIQUE      -- SHA-256, anti-doublon
+    checksum    CHAR(64) NOT NULL UNIQUE      -- SHA-256, anti-duplicate
 );
 
--- Chaque exécution orchestrée
+-- Each orchestrated execution
 CREATE TABLE runs (
     id          BIGSERIAL PRIMARY KEY,
     started_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    descriptor  JSONB NOT NULL,               -- descripteur de tâche
+    descriptor  JSONB NOT NULL,               -- task descriptor
     final_output JSONB,
     aggregate_strategy TEXT NOT NULL
 );
 
--- Une ligne par instance de neuron-translator dans une exécution
+-- One row per neuron-translator instance in an execution
 CREATE TABLE run_instances (
     id          BIGSERIAL PRIMARY KEY,
     run_id      BIGINT NOT NULL REFERENCES runs(id),
-    topology    TEXT NOT NULL,                -- ex. "10,20,5"
+    topology    TEXT NOT NULL,                -- e.g. "10,20,5"
     seed        BIGINT,
     input       JSONB NOT NULL,
     output      JSONB,
@@ -464,7 +434,7 @@ CREATE TABLE run_instances (
     status      TEXT NOT NULL                 -- ok | failed | timeout
 );
 
--- Historique des défaillances (supervisor)
+-- Failure history (supervisor)
 CREATE TABLE incidents (
     id          BIGSERIAL PRIMARY KEY,
     run_id      BIGINT REFERENCES runs(id),
@@ -474,83 +444,78 @@ CREATE TABLE incidents (
 );
 ```
 
-Les tables du registre de clés SSH du mode distant (`users`,
-`access_keys`, `auth_failures`) sont gelées dans le `PLAN.md` de
-`data-base-translator` (sa section 6), qui en est la source de
-vérité ; l'orchestrateur ne les lit ni ne les écrit — le mode
-distant est porté par `inference-translator`.
+The tables of the remote-mode SSH key registry (`users`, `access_keys`,
+`auth_failures`) are frozen in `data-base-translator`'s `PLAN.md` (its
+section 6), which is the source of truth; the orchestrator neither reads
+nor writes them — remote mode is carried by `inference-translator`.
 
 ---
 
-## 7. Contraintes et conventions techniques
+## 7. Technical constraints and conventions
 
-- **Langue du code et des commentaires** : anglais, style Claude
-  Delannoy (commentaires abondants), en cohérence avec
-  `neuron-translator`.
-- **C23 / POSIX.1-2008**, bibliothèques Hurd (`trivfs` pour le MVP,
-  `netfs` si l'arborescence de commandes s'étoffe).
-- **Zéro allocation dans les chemins chauds**, mémoire contiguë,
-  cohérent avec les choix de performance de `neuron-translator`.
-- **Multitâche et multi-utilisateurs** : l'orchestrateur doit piloter
-  plusieurs runs **simultanément** pour plusieurs utilisateurs —
-  exécutions concurrentes sur des topologies distinctes, état
-  cloisonné par `run_id` (descripteurs, `/llm<N>`, agrégats), aucun
-  état global non protégé ne doit sérialiser les utilisateurs entre
-  eux ; le scheduler et le supervisor deviennent le point de
-  passage obligé de cette exigence, testé avec des runs concurrents.
-- **Erreurs réseau ≠ erreurs POSIX** : un statut HTTP non-200 est une
-  donnée exploitable (philosophie `httpfs`), seule la couche transport
-  peut échouer.
-- **Mode distant sans impact** : ni SSH, ni clés, ni port d'écoute —
-  ces responsabilités appartiennent à `inference-translator` et au
-  registre de `data-base-translator`.
-- Chaque translator reste remplaçable : l'orchestrateur ne connaît que
-  les points de montage et les contrats, jamais les binaires.
+- **Language of code and comments**: English, Claude Delannoy style
+  (abundant comments), consistent with `neuron-translator`.
+- **C23 / POSIX.1-2008**, Hurd libraries (`trivfs` for the MVP, `netfs` if
+  the command tree grows).
+- **Zero allocation on hot paths**, contiguous memory, consistent with
+  `neuron-translator`'s performance choices.
+- **Multitasking and multi-user**: the orchestrator must drive several
+  runs **simultaneously** for several users — concurrent executions on
+  distinct topologies, state isolated by `run_id` (descriptors,
+  `/llm<N>`, aggregates), no unprotected global state must serialize
+  users against each other; the scheduler and the supervisor become
+  the mandatory checkpoint of this requirement, tested with concurrent
+  runs.
+- **Network errors ≠ POSIX errors**: a non-200 HTTP status is usable
+  data (`httpfs` philosophy), only the transport layer can fail.
+- **Remote mode without impact**: no SSH, no keys, no listening port —
+  these responsibilities belong to `inference-translator` and to the
+  `data-base-translator` registry.
+- Each translator stays replaceable: the orchestrator only knows the mount
+  points and the contracts, never the binaries.
 
-### Stratégie de tests unitaires
+### Unit test strategy
 
-- **Harnais maison minimal** : macros `CHECK` et compteurs en
-  C23/POSIX, zéro framework externe — même convention que
-  `tests/test_neuron.c` (`neuron-translator`) et la suite
-  d'`httpfs-translator` ; `make check` est la cible standard, exigée
-  par les critères d'acceptation.
-- **Un rôle, une suite** : scheduler, supervisor, evaluator et
-  aggregator sont testés isolément, avec des instances de
-  `neuron-translator` simulées par fichiers de test — l'orchestrateur
-  ne connaissant que les contrats, un fichier qui se comporte comme
-  `/llm<N>` suffit.
-- **Stockage mémoire pour les tests** : le backend `storage_write` /
-  `storage_read` en mémoire (section 4) sert tous les tests
-  unitaires sans serveur PostgreSQL ; la persistance réelle est
-  vérifiée en intégration sur instance jetable.
-- **Réseau simulé, jamais réel** : serveur HTTP embarqué sur boucle
-  locale, à la manière d'`httpfs-translator` ; contenus et statuts
-  non-200 sont des fichiers de test.
-- **Déterminisme** : descripteurs et entrées figés ; aucune horloge
-  ni aléa non semé n'entre dans la suite.
+- **Minimal in-house harness**: `CHECK` macros and counters in
+  C23/POSIX, zero external framework — same convention as
+  `tests/test_neuron.c` (`neuron-translator`) and the `httpfs-translator`
+  suite; `make check` is the standard target, required by the acceptance
+  criteria.
+- **One role, one suite**: scheduler, supervisor, evaluator and
+  aggregator are tested in isolation, with `neuron-translator` instances
+  simulated by test files — since the orchestrator only knows the
+  contracts, a file that behaves like `/llm<N>` is enough.
+- **In-memory storage for tests**: the in-memory `storage_write` /
+  `storage_read` backend (section 4) serves all unit tests without a
+  PostgreSQL server; real persistence is verified in integration on a
+  disposable instance.
+- **Simulated network, never real**: HTTP server embedded on the
+  loopback, in the manner of `httpfs-translator`; non-200 contents and
+  statuses are test files.
+- **Determinism**: frozen descriptors and inputs; no clock or unseeded
+  randomness enters the suite.
 
 ---
 
-## 8. Jalons synthétiques
+## 8. Synthetic milestones
 
-| Phase | Contenu | Dépend de |
+| Phase | Content | Depends on |
 |---|---|---|
-| 0 | Spécification, contrats, schéma SQL | — |
-| 1 | MVP : N neuron-translator, agrégation simple, persistance PostgreSQL | 0 |
-| 2 | Supervisor, parallelisme, résilience (incidents persistés) | 1 |
-| 3 | Prompt → URL → httpfs → entrées réseau (training_data persisté) | 1, inference 0–1 |
-| 4 | Rejouabilité : rejeu, historique, requêtes en base | 1, 3 |
-| 5 | Évaluation pondérée, sélection de topologies | 2, 4 |
-| 6 | Durcissement, CI Hurd, v1.0 | 1–5 |
-| 7 | Apprentissage distribué (pondérations persistées), cluster SSH, supervision `watch`, v1.1 | 4, 5, 6 | inference phase 8 |
+| 0 | Specification, contracts, SQL schema | — |
+| 1 | MVP: N neuron-translator, simple aggregation, PostgreSQL persistence | 0 |
+| 2 | Supervisor, parallelism, resilience (persisted incidents) | 1 |
+| 3 | Prompt → URL → httpfs → network inputs (training_data persisted) | 1, inference 0–1 |
+| 4 | Replayability: replay, history, database queries | 1, 3 |
+| 5 | Weighted evaluation, topology selection | 2, 4 |
+| 6 | Hardening, Hurd CI, v1.0 | 1–5 |
+| 7 | Distributed learning (persisted weights), SSH cluster, `watch` supervision, v1.1 | 4, 5, 6 | inference phase 8 |
 
-Deux fils de travail (1→2 et 1→3) peuvent avancer en parallèle après
-le MVP. La base de données est intégrée dès la phase 1 : elle n'est
-plus un chantier en soi mais une propriété permanente du système —
-chaque phase qui suit ne fait qu'écrire ou lire davantage dans les
-tables déjà créées.
+Two work streams (1→2 and 1→3) can progress in parallel after the MVP.
+The database is integrated from phase 1: it is no longer a work site of
+its own but a permanent property of the system — each following phase
+only writes or reads more in the already-created tables.
 
-Le mode distant (datacenter/cluster) est porté par
-`inference-translator` (SSH, clés SSH nominatives) et le registre de
-`data-base-translator` : l'orchestrateur n'y participe pas, il ne fait
-que respecter le trio JSON `request`/`status`/`result`.
+Remote mode (datacenter/cluster) is carried by `inference-translator`
+(SSH, nominative SSH keys) and the `data-base-translator` registry: the
+orchestrator does not take part in it, it only honors the trio JSON
+`request`/`status`/`result`.

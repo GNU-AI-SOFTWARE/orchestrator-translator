@@ -4,7 +4,7 @@
 #
 # Phase 4.2 end-to-end on the Hurd VM: FIFO queue persisted in /db,
 # priorities, cancellation, crash recovery ("kill mid-run -> run
-# repris/rejoué, aucun trou").
+# resumed/replayed, no gap").
 #
 #  1. A run row is inserted directly into /db WITHOUT instance rows:
 #     exactly the durable state of a translator killed mid-run.  After
@@ -46,7 +46,7 @@ say "simulated crash rows: pending=$PEND cancelled=$CANC"
 
 remount_orc
 
-# the pending run must be re-executed (rejoué): it ends up with
+# the pending run must be re-executed (replayed): it ends up with
 # instance rows in /db (deterministic assertion on the durable state)
 C=""
 for i in $(seq 1 30); do

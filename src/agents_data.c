@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org> */
 
-/* agents_data.c — genere depuis agents-registry.json (.opencode/agents)
- * du depot GNU-AI-SOFTWARE : la liste embarquee des agents GNU AI,
- * servie par la commande {"command": "agents"} / (agents). */
+/* agents_data.c — generated from agents-registry.json (.opencode/agents)
+ * of the GNU-AI-SOFTWARE repo: the embedded list of GNU AI agents,
+ * served by the {"command": "agents"} / (agents) command. */
 
 #include "agents_data.h"
 

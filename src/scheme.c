@@ -2,22 +2,22 @@
  * SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org> */
 
 /*
- * scheme.c — Lecteur de commandes /orchestrate en syntaxe Scheme (R7RS).
+ * scheme.c — /orchestrate command reader in Scheme syntax (R7RS).
  *
- * Une ligne qui commence par '(' est une S-expression :
+ * A line starting with '(' is an S-expression:
  *   (status)  (result)  (history)  (watch)  (metrics)  (queue)
- *   (spec "lisp")            ou  (spec #:name "lisp")
- *   (fetch "https://…")      ou  (fetch #:url "…")
- *   (replay 1)               ou  (replay #:run_id 1)
+ *   (spec "lisp")            or  (spec #:name "lisp")
+ *   (fetch "https://…")      or  (fetch #:url "…")
+ *   (replay 1)               or  (replay #:run_id 1)
  *   (run #:instances 1 #:topologies ("2,4,1") #:input (0.5 0.3)
  *        #:aggregate mean)
  *   (autolearn #:enabled #t #:threshold 0.9)
  *   (agent #:goal "…" #:tools (status metrics) #:max-turns 8)
  *
- * Mêmes commandes, mêmes mots-clés que le JSON (préfixés '#:' comme les
- * keywords R7RS), mêmes bornes : une violation reste une réponse
- * "invalid" lisible, jamais un crash.  Aucune allocation : chaînes et
- * symboles décodés vont dans l'arène fournie par le caller.
+ * Same commands, same keywords as JSON (prefixed '#:' like R7RS
+ * keywords), same bounds: a violation stays a readable "invalid"
+ * response, never a crash.  No allocation: decoded strings and
+ * symbols go into the arena provided by the caller.
  */
 
 #include "scheme.h"
@@ -45,18 +45,18 @@ s_skip_ws (struct ssc *sc)
           char c = sc->s[sc->pos];
           if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
             sc->pos++;
-          else if (c == ';')                    /* commentaire de ligne */
+          else if (c == ';')                    /* line comment */
             {
               while (sc->pos < sc->len && sc->s[sc->pos] != '\n')
                 sc->pos++;
             }
           else if (c == '#' && sc->pos + 1 < sc->len
                    && sc->s[sc->pos + 1] == '|')
-            break;                              /* bloc #| ... |# */
+            break;                              /* block #| ... |# */
           else
             return;
         }
-      /* commentaire bloc #| ... |#, imbriquable (Common Lisp) */
+      /* block comment #| ... |#, nestable (Common Lisp) */
       if (sc->pos + 1 < sc->len && sc->s[sc->pos] == '#'
           && sc->s[sc->pos + 1] == '|')
         {
@@ -106,7 +106,7 @@ s_arena (struct ssc *sc, const char *p, size_t len)
   return out;
 }
 
-/* Chaîne "…" décodée dans l'arène. */
+/* String "…" decoded into the arena. */
 static const char *
 s_string (struct ssc *sc)
 {
@@ -147,7 +147,7 @@ s_string (struct ssc *sc)
   return NULL;
 }
 
-/* Symbole ou keyword (#:name), copié dans l'arène. */
+/* Symbol or keyword (#:name), copied into the arena. */
 static const char *
 s_symbol (struct ssc *sc)
 {
@@ -172,7 +172,7 @@ enum sval_kind { SVAL_NONE, SVAL_STR, SVAL_SYM, SVAL_NUM, SVAL_BOOL,
 struct sval
   {
     enum sval_kind kind;
-    const char *str;      /* STR / SYM / KEYWORD (arène, NUL) */
+    const char *str;      /* STR / SYM / KEYWORD (arena, NUL) */
     double num;
     int boolean;
   };
@@ -185,8 +185,8 @@ s_none (void)
   return v;
 }
 
-/* Parse une valeur ; SVAL_LIST laisse le scanner SUR le '(' (le caller
- * itère avec s_list_next), SVAL_END = ')' de liste consommé. */
+/* Parse a value; SVAL_LIST leaves the scanner ON the '(' (the caller
+ * iterates with s_list_next), SVAL_END = list ')' consumed. */
 static struct sval
 s_value (struct ssc *sc)
 {
@@ -239,7 +239,7 @@ s_value (struct ssc *sc)
               v.kind = SVAL_LIST;
               return v;
             }
-          if (n == '\\')                         /* #\a caractere */
+          if (n == '\\')                         /* #\a character */
             {
               sc->pos += 2;
               {
@@ -249,7 +249,7 @@ s_value (struct ssc *sc)
                        && sc->s[sc->pos] != '"' && sc->s[sc->pos] != ';')
                   sc->pos++;
                 if (sc->pos == start && sc->pos < sc->len)
-                  sc->pos++;                      /* un seul caractere */
+                  sc->pos++;                      /* a single character */
                 {
                   const char *nm = s_arena (sc, sc->s + start, sc->pos - start);
                   if (nm == NULL)
@@ -262,7 +262,7 @@ s_value (struct ssc *sc)
           if (n == 'x' || n == 'X' || n == 'b' || n == 'B'
               || n == 'o' || n == 'O')
             {
-              /* #x1F #b101 #o17 : entier en base 2/8/16 (Common Lisp) */
+              /* #x1F #b101 #o17 : integer in base 2/8/16 (Common Lisp) */
               int base = (n == 'x' || n == 'X') ? 16 : (n == 'b' || n == 'B') ? 2 : 8;
               size_t start;
 
@@ -291,7 +291,7 @@ s_value (struct ssc *sc)
             }
           if (n == 'c' || n == 'C')
             {
-              /* #c(1 2) complexe : lu et rejeté proprement */
+              /* #c(1 2) complex: read and cleanly rejected */
               return v;
             }
           if (n == 't' || n == 'f')
@@ -303,7 +303,7 @@ s_value (struct ssc *sc)
             }
           if (n == ':')
             {
-              /* mot-cle Common Lisp :name (en plus du R7RS #:name) */
+              /* Common Lisp keyword :name (in addition to R7RS #:name) */
               sc->pos += 2;
               {
                 const char *k = s_symbol (sc);
@@ -331,7 +331,7 @@ s_value (struct ssc *sc)
     }
   if (c == '|')
     {
-      /* symbole avec espaces |symbole| (Common Lisp) */
+      /* symbol with spaces |symbol| (Common Lisp) */
       const char *sym;
 
       sc->pos++;
@@ -352,7 +352,7 @@ s_value (struct ssc *sc)
     }
   if (c == ':')
     {
-      /* mot-cle CL :name */
+      /* CL keyword :name */
       sc->pos++;
       {
         const char *k = s_symbol (sc);
@@ -364,7 +364,7 @@ s_value (struct ssc *sc)
     }
   if (c == '(')
     {
-      /* (quote v) en valeur : évalue à v */
+      /* (quote v) as a value: evaluates to v */
       size_t save = sc->pos;
       const char *q;
 
@@ -408,7 +408,7 @@ s_value (struct ssc *sc)
     tok = s_arena (sc, sc->s + start, sc->pos - start);
     if (tok == NULL)
       return v;
-    /* exposant décimal CL 'd'/'D' -> 'e' pour strtod */
+    /* CL decimal exponent 'd'/'D' -> 'e' for strtod */
     {
       char *dp = strchr (tok, 'd');
       char *dP = strchr (tok, 'D');
@@ -416,7 +416,7 @@ s_value (struct ssc *sc)
 
       if (p != NULL && p != tok && isdigit ((unsigned char) p[-1]))
         {
-          /* copier avec d->e dans l'arène */
+          /* copy with d->e into the arena */
           size_t len = sc->pos - start;
           char *mut = (char *) tok;
           mut[p - tok] = 'e';
@@ -429,7 +429,7 @@ s_value (struct ssc *sc)
         v.kind = SVAL_NUM; v.num = d;
         return v;
       }
-    /* rationnel a/b (ex. 1/6) : accepté en décimal */
+    /* rational a/b (e.g. 1/6): accepted as decimal */
     {
       const char *slash = strchr (tok, '/');
       if (slash != NULL && slash != tok)
@@ -444,7 +444,7 @@ s_value (struct ssc *sc)
             }
         }
     }
-    /* booléens Lisp : t et nil */
+    /* Lisp booleans: t and nil */
     if (strcmp (tok, "t") == 0)
       {
         v.kind = SVAL_BOOL; v.boolean = 1;
@@ -460,7 +460,7 @@ s_value (struct ssc *sc)
   }
 }
 
-/* Itère une liste ouverte : valeur suivante, SVAL_END sur ')'. */
+/* Iterate an open list: next value, SVAL_END on ')'. */
 static struct sval
 s_list_next (struct ssc *sc)
 {
@@ -490,7 +490,7 @@ s_num_int (struct sval v, long long *out)
   return true;
 }
 
-/* ---- remplissage des champs ------------------------------------------- */
+/* ---- field filling ---------------------------------------------------- */
 
 struct sdesc_flags { bool instances, topologies, input, aggregate; };
 
@@ -570,24 +570,24 @@ s_field_desc (struct orc_request *req, const char *key, struct sval v,
       d->priority = (int) n;
     }
   else
-    return 1;                                   /* pas une clé descripteur */
+    return 1;                                   /* not a descriptor key */
   return 0;
 }
 
-/* Traite UNE paire keyword selon la commande courante. */
+/* Handle ONE keyword pair according to the current command. */
 static int
 s_field (struct orc_request *req, const char *key, struct sval v,
          struct ssc *sc, struct sdesc_flags *f)
 {
   long long n;
 
-  /* clés communes au descripteur d'abord */
+  /* descriptor-wide keys first */
   if (req->command == ORC_CMD_RUN || req->command == ORC_CMD_CONVERSATION
       || req->command == ORC_CMD_SHARD || req->command == ORC_CMD_CANARY
       || req->command == ORC_CMD_FETCH_RUN)
     {
       int r = s_field_desc (req, key, v, sc, f);
-      if (r != 1)                               /* 0 = traité, -1 = erreur */
+      if (r != 1)                               /* 0 = handled, -1 = error */
         return r;
     }
 
@@ -787,7 +787,7 @@ s_field (struct orc_request *req, const char *key, struct sval v,
   return -1;
 }
 
-/* ---- point d'entrée ---------------------------------------------------- */
+/* ---- entry point ------------------------------------------------------- */
 
 int
 orc_parse_scheme (const char *line, size_t len,
@@ -811,13 +811,13 @@ orc_parse_scheme (const char *line, size_t len,
   sc.used = 0;
 
   s_skip_ws (&sc);
-  if (s_peek (&sc) == '\'' || s_peek (&sc) == '`')   /* '(c) ou `(c) */
+  if (s_peek (&sc) == '\'' || s_peek (&sc) == '`')   /* '(c) or `(c) */
     {
       sc.pos++;
       s_skip_ws (&sc);
     }
   if (s_peek (&sc) != '(')
-    return 0;                                   /* pas une S-expression */
+    return 0;                                   /* not an S-expression */
   sc.pos++;
   s_skip_ws (&sc);
   cmd = s_symbol (&sc);
@@ -828,7 +828,7 @@ orc_parse_scheme (const char *line, size_t len,
     }
 
   /* Lisp form (quote x): the quoted symbol IS the command, so that
-   * '(status) et (quote status) are accepted like (status). */
+   * '(status) and (quote status) are accepted like (status). */
   if (strcmp (cmd, "quote") == 0)
     {
       struct sval q = s_value (&sc);
@@ -887,8 +887,8 @@ orc_parse_scheme (const char *line, size_t len,
       return -1;
     }
 
-  /* Corps de la liste : paires keyword, ou UNE valeur positionnelle
-   * pour spec / fetch / replay / cancel. */
+  /* List body: keyword pairs, or ONE positional value for
+   * spec / fetch / replay / cancel. */
   for (;;)
     {
       struct sval k = s_list_next (&sc);
@@ -907,7 +907,7 @@ orc_parse_scheme (const char *line, size_t len,
             return -1;
           continue;
         }
-      /* valeur positionnelle : une seule, pour les 4 commandes simples */
+      /* positional value: only one, for the 4 simple commands */
       if (!positional_done
           && (req->command == ORC_CMD_SPEC || req->command == ORC_CMD_FETCH
               || req->command == ORC_CMD_REPLAY || req->command == ORC_CMD_CANCEL))
@@ -946,7 +946,7 @@ orc_parse_scheme (const char *line, size_t len,
       return -1;
     }
 
-  /* Validations finales — identiques au contrat JSON. */
+  /* Final validations — identical to the JSON contract. */
   if (req->command == ORC_CMD_SPEC && !req->has_spec_name)
     { s_fail (req, ORC_INVALID_FIELD, "name"); return -1; }
   if ((req->command == ORC_CMD_FETCH || req->command == ORC_CMD_FETCH_RUN)

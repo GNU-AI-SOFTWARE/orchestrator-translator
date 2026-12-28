@@ -2,19 +2,19 @@
  * SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org> */
 
 /*
- * scheme.h — Commandes de /orchestrate en syntaxe Scheme (R7RS).
+ * scheme.h — /orchestrate commands in Scheme syntax (R7RS).
  *
- * Une ligne qui commence par '(' est une S-expression, pas du JSON :
- *   (status)                          — les commandes sans argument
+ * A line starting with '(' is an S-expression, not JSON:
+ *   (status)                          — argument-less commands
  *   (spec "lisp")  (spec #:name "lisp")
  *   (fetch "https://…")  (fetch #:url "…")
  *   (replay 1)  (replay #:run_id 1)
  *   (run #:instances 1 #:topologies ("2,4,1") #:input (0.5 0.3)
  *        #:aggregate mean)
  *
- * Mêmes commandes, mêmes mots-clés que le JSON (avec le préfixe '#:'
- * des keywords R7RS), mêmes bornes : une violation reste une réponse
- * "invalid" lisible, jamais un crash.
+ * Same commands, same keywords as JSON (with the '#:' prefix of
+ * R7RS keywords), same bounds: a violation stays a readable
+ * "invalid" response, never a crash.
  */
 
 #ifndef ORC_SCHEME_H
@@ -24,11 +24,11 @@
 
 #include <stddef.h>
 
-/* Parse une commande Scheme.  Retourne :
- *   1  si la ligne est une S-expression valide (req rempli),
- *   0  si la ligne ne commence pas par '(' (laisser lire le JSON),
- *  -1  si la S-expression est invalide (req->command = ORC_CMD_INVALID,
- *      req->invalid et req->invalid_detail positionnés). */
+/* Parse a Scheme command.  Returns:
+ *   1  if the line is a valid S-expression (req filled),
+ *   0  if the line does not start with '(' (let JSON be read),
+ *  -1  if the S-expression is invalid (req->command = ORC_CMD_INVALID,
+ *      req->invalid and req->invalid_detail set). */
 int orc_parse_scheme (const char *line, size_t len,
                       char *scratch, size_t scratch_cap,
                       struct orc_request *req);

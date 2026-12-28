@@ -8,116 +8,115 @@ General Public License as published by the Free Software Foundation,
 either version 3 of the License, or (at your option) any later version.
 -->
 
-# orchestrator-translator — SPEC (contrats gelés, phases 0–1)
+# orchestrator-translator — SPEC (frozen contracts, phases 0–1)
 
-Ce document reprend, tel qu'implémenté, les contrats gelés par le
-`PLAN.md` (sections 3.3, 4 et 5 phases 0–1). Il sert de référence
-croisée avec `neuron-translator` (contrat d'instance),
-`data-base-translator` (contrat `orchestrator → database`) et
+This document restates, as implemented, the contracts frozen by
+`PLAN.md` (sections 3.3, 4 and 5, phases 0–1). It serves as a
+cross-reference with `neuron-translator` (instance contract),
+`data-base-translator` (`orchestrator → database` contract) and
 `inference-translator` (trio JSON).
 
-## 1. Points de montage (gelés)
+## 1. Mount points (frozen)
 
-| Nœud | Rôle | Phase |
+| Node | Role | Phase |
 |---|---|---|
-| `/orchestrate` | ce translator : commandes en `write`, `status`/`result` en `read` | 1 |
-| `/llm<N>` | instances de `neuron-translator` montées par le scheduler | 1 |
-| `/db` | persistance PostgreSQL via `data-base-translator` | 1 |
-| `/web` | transport HTTP via `httpfs-translator` | 3 |
-| `/inference` | requête structurée de l'interface | 3 |
+| `/orchestrate` | this translator: commands in `write`, `status`/`result` in `read` | 1 |
+| `/llm<N>` | `neuron-translator` instances mounted by the scheduler | 1 |
+| `/db` | PostgreSQL persistence via `data-base-translator` | 1 |
+| `/web` | HTTP transport via `httpfs-translator` | 3 |
+| `/inference` | structured interface request | 3 |
 
-## 2. Contrat `orchestrator → neuron` (gelé, conforme à l'implémentation)
+## 2. `orchestrator → neuron` contract (frozen, as implemented)
 
-Le scheduler monte chaque instance (`settrans -a /llm<N>
-<hurd/sigmoid-neuron-translator>`, binaire configurable), puis pour
-chaque instance :
+The scheduler mounts each instance (`settrans -a /llm<N>
+<hurd/sigmoid-neuron-translator>`, configurable binary), then for
+each instance:
 
-1. `write` de la topologie : une ligne `10,20,5` (entiers ≥ 1
-   séparés par virgules, ≥ 2 couches — format de
-   `parse_config_string`).
-2. `write` du vecteur d'entrée : une ligne `0.5,0.3` (flottants
-   séparés par virgules — format de `parse_input_string` ; la passe
-   avant ne s'exécute que si le vecteur est complet).
-3. `read` du texte d'état : la sortie est extraite des lignes
-   `[<i>]: <valeur>` (section `Output:` du texte servi par
-   l'instance).
+1. topology `write`: one line `10,20,5` (integers ≥ 1 separated
+   by commas, ≥ 2 layers — `parse_config_string` format).
+2. input vector `write`: one line `0.5,0.3` (floats separated by
+   commas — `parse_input_string` format; the forward pass only
+   runs when the vector is complete).
+3. status text `read`: the output is extracted from the
+   `[<i>]: <value>` lines (`Output:` section of the text served by
+   the instance).
 
-Un vecteur d'entrée est limité à **64 valeurs** en phase 1 :
-l'interface de commande de `neuron-translator` traite une écriture
-par ligne et limite une commande à 1023 octets (limiter le vecteur
-est le choix MVP ; relever cette limite appartient à la revue
-`stats`/graine de la phase 5).
+An input vector is limited to **64 values** in phase 1: the
+`neuron-translator` command interface processes one write per line
+and caps a command at 1023 bytes (limiting the vector is the MVP
+choice; raising this limit belongs to the `stats`/seed review of
+phase 5).
 
-## 3. Contrat `orchestrator → database` (gelé côté data-base)
+## 3. `orchestrator → database` contract (frozen on the data-base side)
 
-Uniquement via `/db` et son protocole de lignes (voir le SPEC.md
-de `data-base-translator`) :
+Only via `/db` and its line protocol (see `data-base-translator`'s
+SPEC.md):
 
-- `{"table": "runs", "row": {"descriptor": <descripteur brut>,
-  "aggregate_strategy": "<stratégie>"}}` → `{"ok": true, "id": N}` ;
+- `{"table": "runs", "row": {"descriptor": <raw descriptor>,
+  "aggregate_strategy": "<strategy>"}}` → `{"ok": true, "id": N}` ;
 - `{"table": "run_instances", "row": {"run_id": N, "topology":
-  "<t>", "input": [<vecteur>], "output": [<vecteur>] ou null,
+  "<t>", "input": [<vector>], "output": [<vector>] or null,
   "status": "ok" | "failed"}}` → `{"ok": true, "id": M}`.
 
-Le `run` est inséré **avant** la première instance (durabilité dès
-la première exécution), chaque `run_instances` **dès sa
-collecte**. `final_output` reste NULL en phase 1 : le contrat de
-`/db` n'offre pas encore d'opération de mise à jour (revue
-conjointe avec la phase 2 de data-base-translator) ; le résultat
-agrégé reste servi par `/orchestrate/result`.
+The `run` is inserted **before** the first instance (durability
+from the first execution), each `run_instances` **as soon as it is
+collected**. `final_output` stays NULL in phase 1: the `/db` contract
+does not yet offer an update operation (joint review with phase 2
+of data-base-translator); the aggregated result remains served by
+`/orchestrate/result`.
 
-## 4. Couche stockage : `storage_write` / `storage_read`
+## 4. Storage layer: `storage_write` / `storage_read`
 
-Interface unique (PLAN section 4), deux implémentations :
+Single interface (PLAN section 4), two implementations:
 
 | Backend | Usage | Transport |
 |---|---|---|
-| `db` (défaut) | production | nœud POSIX `/db` (translator monté) — ou, pour l'intégration hors Hurd, le binaire de vérification `db-translator` lancé en sous-processus (`dbexec`), même protocole de lignes |
-| `mem` | **tests unitaires uniquement, jamais en production** | mémoire |
+| `db` (default) | production | POSIX node `/db` (translator mounted) — or, for off-Hurd integration, the `db-translator` verification binary spawned as a child process (`dbexec`), same line protocol |
+| `mem` | **unit tests only, never in production** | memory |
 
-## 5. Le nœud `/orchestrate` en phase 1 (trivfs)
+## 5. The `/orchestrate` node in phase 1 (trivfs)
 
-MVP `trivfs` : un seul nœud, protocole « une ligne JSON en, une
-ligne JSON servie en `read` », un curseur par lecteur (le même
-mécanisme que `/db`). L'arborescence `/orchestrate/status` et
-`/orchestrate/result` (netfs) servira le même JSON en phase 2+ ;
-en phase 1, chaque rôle s'obtient par le protocole :
+MVP `trivfs`: a single node, protocol "one JSON line in, one JSON
+line served on `read`", one cursor per reader (the same mechanism as
+`/db`). The `/orchestrate/status` and `/orchestrate/result` tree
+(netfs) will serve the same JSON in phase 2+; in phase 1, each role
+is obtained through the protocol:
 
 ```
 echo '{"run": {"instances": 2, "topologies": ["2,4,1"], "input": [0.5, 0.3], "aggregate": "majority"}}' | tee /orchestrate
-cat /orchestrate          # → le résultat (type 3)
-echo '{"command": "status"}' | tee /orchestrate && cat /orchestrate    # → l'état (type 2)
-echo '{"command": "result"}' | tee /orchestrate && cat /orchestrate   # → le dernier résultat
+cat /orchestrate          # → the result (type 3)
+echo '{"command": "status"}' | tee /orchestrate && cat /orchestrate    # → the state (type 2)
+echo '{"command": "result"}' | tee /orchestrate && cat /orchestrate   # → the last result
 ```
 
-Un descripteur nu (`{"instances": …}` sans `run`) est accepté
-comme commande `run`. L'exécution est synchrone en phase 1 : le
-`write` rend la main quand le run est terminé (parallélisme et
-suivi en cours d'exécution : phase 2).
+A bare descriptor (`{"instances": …}` without `run`) is accepted
+as a `run` command. Execution is synchronous in phase 1: the
+`write` returns when the run is finished (parallelism and
+in-progress tracking: phase 2).
 
-## 6. Descripteur de tâche (gelé)
+## 6. Task descriptor (frozen)
 
-Une ligne JSON, un objet unique :
+One JSON line, a single object:
 
 ```json
 {"instances": 3, "topologies": ["10,20,5", "10,30,5"], "input": [0.5, 0.3], "aggregate": "majority"}
 ```
 
-- `instances` : entier requis, 1..64 ;
-- `topologies` : tableau de chaînes requis (≥ 1), chaque topologie
-  ≤ 63 octets, cyclées si moins que `instances` ;
-- `input` : tableau de nombres requis, 1..64 valeurs ;
-- `aggregate` : `"majority"` | `"mean"`, requis ;
-- clé inconnue, type inattendu, valeur hors bornes → réponse
-  `{"invalid": "<raison>"}` (`line`, `json`, `field`, `type`,
-  `value`, `key`, `toolong`), jamais une erreur POSIX.
+- `instances`: required integer, 1..64 ;
+- `topologies`: required array of strings (≥ 1), each topology
+  ≤ 63 bytes, cycled if fewer than `instances` ;
+- `input`: required array of numbers, 1..64 values ;
+- `aggregate`: `"majority"` | `"mean"`, required ;
+- unknown key, unexpected type, out-of-range value → response
+  `{"invalid": "<reason>"}` (`line`, `json`, `field`, `type`,
+  `value`, `key`, `toolong`), never a POSIX error.
 
-Le descripteur est persisté **verbatim** dans
+The descriptor is persisted **verbatim** in
 `runs.descriptor`.
 
-## 7. Trio JSON `request`/`status`/result (gelé avec inference-translator)
+## 7. Trio JSON `request`/`status`/result (frozen with inference-translator)
 
-**Type 2 — `status`** (servi par `{"command": "status"}`) :
+**Type 2 — `status`** (served by `{"command": "status"}`):
 
 ```json
 {"run_id": 12, "state": "done", "instances": [
@@ -125,44 +124,40 @@ Le descripteur est persisté **verbatim** dans
   {"id": 2, "topology": "2,4,1", "state": "failed"}]}
 ```
 
-`state` du run : `idle` (avant tout run), `done`, `failed` (aucune
-instance n'a rendu de sortie). `state` d'instance : `done`,
-`failed`. (`running`/`busy` apparaîtront avec le supervisor de
-phase 2.)
+Run `state`: `idle` (before any run), `done`, `failed` (no instance
+produced output). Instance `state`: `done`, `failed`.
+(`running`/`busy` will appear with the phase 2 supervisor.)
 
-**Type 3 — `result`** (servi après un run, ou par
-`{"command": "result"}`) :
+**Type 3 — `result`** (served after a run, or by
+`{"command": "result"}`):
 
 ```json
 {"run_id": 12, "state": "done", "aggregate_strategy": "majority",
  "output": "[0.0, 1.0]", "confidence": 0.667}
 ```
 
-- `output` : le vecteur agrégé, sérialisé en chaîne.
-- `confidence` : part des instances **en accord complet** avec la
-  sortie agrégée — pour `majority`, mêmes bits (seuil 0.5) sur
-  toutes les composantes ; pour `mean`, écart < 0.25 sur toutes
-  les composantes.
-- sans résultat : `{"empty": true}`.
-- échec de transport (instance ou `/db` injoignable) : `EIO` au
-  `write`, le slot de lecture est inchangé.
+- `output`: the aggregated vector, serialized as a string.
+- `confidence`: share of instances **in full agreement** with the
+  aggregated output — for `majority`, same bits (threshold 0.5) on
+  every component; for `mean`, deviation < 0.25 on every component.
+- no result: `{"empty": true}`.
+- transport failure (instance or `/db` unreachable): `EIO` on
+  `write`, the read slot is unchanged.
 
-## 8. Agrégation (phase 1)
+## 8. Aggregation (phase 1)
 
-- **`majority`** : par composante, bit = `valeur ≥ 0.5` ; le bit
-  majoritaire l'emporte (égalité → 1) ; la composante agrégée
-  vaut `1.0` ou `0.0`.
-- **`mean`** : moyenne arithmétique uniforme par composante.
-- Composantes manquantes d'une instance plus courte : comptées
-  `0.0`. Les pondérations apprises arrivent en phase 5.
+- **`majority`**: per component, bit = `value ≥ 0.5`; the majority
+  bit wins (tie → 1); the aggregated component is `1.0` or `0.0`.
+- **`mean`**: uniform arithmetic mean per component.
+- Missing components of a shorter instance: counted as `0.0`.
+  Learned weights arrive in phase 5.
 
-## 9. Limites assumées en phase 1
+## 9. Assumed limits in phase 1
 
-- Exécution des instances **séquentielle** (parallélisme :
-  phase 2) ; serveur trivfs mono-thread : pas d'état mutable
-  partagé sans verrou, un curseur de lecture par fichier ouvert.
-- Une seule ligne de commande par `write` (limite 64 Kio) ; les
-  erreurs de contrat sont des réponses, seul le transport échoue
-  en `EIO`.
-- `final_output` non persisté (voir section 3) ; `seed` et
-  `score` des instances NULL (graine et évaluation : phases 5).
+- Sequential instance execution (parallelism: phase 2);
+  single-threaded trivfs server: no shared mutable state without a
+  lock, one read cursor per open file.
+- One command line per `write` (64 KiB limit); contract errors are
+  responses, only transport fails with `EIO`.
+- `final_output` not persisted (see section 3); instance `seed` and
+  `score` NULL (seed and evaluation: phase 5).

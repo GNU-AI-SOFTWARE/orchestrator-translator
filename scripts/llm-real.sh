@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org>
 #
-# llm-real.sh — branche le VRAI LLM de GNU AI comme instance /llm<N> en
-# mode dir:.  Même contrat que tests/llm-stub.sh (une boucle, deux
-# fichiers), mais chaque nouvelle commande dans <dir>/llm<N>.in est
-# transmise au moteur d'inférence réel (par défaut la stack hôte
-# launch_inference_host.sh --batch, cf. gnuai-hello-python.sh) et la
-# réponse est re-publiée dans <dir>/llm<N>.out sous forme de section
-# Agent: que lit l'agent de l'orchestrateur :
+# llm-real.sh — plugs the REAL GNU AI LLM as instance /llm<N> in
+# dir: mode.  Same contract as tests/llm-stub.sh (one loop, two
+# files), but each new command in <dir>/llm<N>.in is forwarded to the
+# real inference engine (by default the host stack
+# launch_inference_host.sh --batch, cf. gnuai-hello-python.sh) and the
+# answer is republished in <dir>/llm<N>.out as a section
+# Agent: as read by the orchestrator's agent:
 #
 #   Output:
 #   [0]: 0.5
@@ -16,13 +16,13 @@
 #   {"answer": "..."}
 #
 # usage: llm-real.sh <dir> <instance>
-#   env: SRC_ROOT        (défaut /home/claire/GNU-AI)
-#        ENG_ROOT        racine d'un moteur inference-translator persistant
-#                        (défaut: $dir/engine) — le vrai LLM tourne en
-#                        --root, le client batch ne fait que le piloter
-#        INFERENCE_TRAINING cache d'entraînement (défaut ~/.inference-training.ndjson)
-#        LLM_REAL_BACKEND commande personnalisée ; "$goal" est passé en
-#                        dernier argument (remplace le client batch)
+#   env: SRC_ROOT        (default /home/claire/GNU-AI)
+#        ENG_ROOT        root of a persistent inference-translator engine
+#                        (default: $dir/engine) — the real LLM runs with
+#                        --root, the batch client only drives it
+#        INFERENCE_TRAINING training cache (default ~/.inference-training.ndjson)
+#        LLM_REAL_BACKEND custom command ; "$goal" is passed as the
+#                        last argument (replaces the batch client)
 #
 # example: llm-real.sh "$WORK/llms" 1 &
 
@@ -65,7 +65,7 @@ call_backend() {
         # shellcheck disable=SC2086
         printf '%s\n/quit\n' "$goal" | $LLM_REAL_BACKEND "$goal" 2>/dev/null
     else
-        # vrai LLM = moteur persistant + client batch (rapide, quelques s)
+        # real LLM = persistent engine + batch client (fast, a few s)
         printf '%s\n/quit\n' "$goal" | \
             INFERENCE_TRAINING="$INFERENCE_TRAINING" \
             "$INF_BIN" --mount "$ENG_ROOT" --batch - 2>/dev/null

@@ -519,7 +519,7 @@ main (void)
     CHECK (recovered == 1);            /* only the interrupted run */
 
     /* it was started immediately (nothing was live): poll until
-     * the recovered run finishes — it is REJOUÉ under its own id */
+     * the recovered run finishes — it is REPLAYED under its own id */
     {
       int tries;
       char want[32];

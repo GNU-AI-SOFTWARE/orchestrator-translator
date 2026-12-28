@@ -25,29 +25,30 @@
 #define _GNU_SOURCE
 /*
  * ---------------------------------------------------------------------
- *  NOTE DU DÉVELOPPEUR (style Delannoy)
+ *  DEVELOPER NOTE (Delannoy style)
  * ---------------------------------------------------------------------
- *  Rôle de ce fichier : le MOTEUR de /orchestrate.  Il reçoit les
- *  commandes JSON (une par ligne), les fait exécuter par un thread
- *  worker sur la flotte /llm1..N via le scheduler, agrège les sorties,
- *  persiste tout dans /db et publie la réponse dans un slot unique.
+ *  Role of this file: the ENGINE of /orchestrate.  It receives the
+ *  JSON commands (one per line), has them executed by a worker thread
+ *  on the /llm1..N fleet via the scheduler, aggregates the outputs,
+ *  persists everything in /db and publishes the response in a single
+ *  slot.
  *
- *  Contrat de concurrence (à respecter impérativement) :
- *    - eng.lock protège l'état du moteur (run courant, file, slot) ;
- *    - io_lock protège eng.io (la flotte) — ORDRE GLOBAL :
- *      toujours eng.lock -> io_lock, jamais l'inverse ;
- *    - le worker NE prend PAS io_lock pendant toute la durée d'un run
- *      (sinon les commandes status/read, qui passent par io_online(),
- *      bloqueraient jusqu'à la fin du run) : le compteur online est
- *      atomique et cancel_check lit les champs d'annulation en
- *      chargements atomiques (__atomic_load_n), ce qui évite toute
- *      inversion de locks ;
- *    - le worker reçoit une COPIE heap du descripteur (eng.pending est
- *      réutilisé par la commande suivante) ;
- *    - do_replay / do_canary écrivent le slot de réponse sous eng.lock.
+ *  Concurrency contract (to be respected imperatively):
+ *    - eng.lock protects the engine state (current run, queue, slot) ;
+ *    - io_lock protects eng.io (the fleet) — GLOBAL ORDER:
+ *      always eng.lock -> io_lock, never the reverse ;
+ *    - the worker does NOT take io_lock for the whole duration of a run
+ *      (otherwise the status/read commands, which go through io_online(),
+ *      would block until the end of the run): the online counter is
+ *      atomic and cancel_check reads the cancellation fields with
+ *      atomic loads (__atomic_load_n), which avoids any lock
+ *      inversion ;
+ *    - the worker receives a heap COPY of the descriptor (eng.pending
+ *      is reused by the next command) ;
+ *    - do_replay / do_canary write the response slot under eng.lock.
  *
- *  Pièges corrigés après audit : double unlock dans do_replay,
- *  unlock sans lock, écritures du slot hors lock dans do_canary.
+ *  Traps fixed after audit: double unlock in do_replay,
+ *  unlock without lock, slot writes outside the lock in do_canary.
  * ---------------------------------------------------------------------
  */
 #define _GNU_SOURCE 1        /* PTHREAD_MUTEX_RECURSIVE for eng.lock */
