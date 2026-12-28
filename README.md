@@ -69,15 +69,15 @@ One JSON line per `write`, one response line served by `read`
 - `{"command": "agent", "goal": "...", ...}` — the world-agent loop
   over `/llm<N>` (bounded tools, replayable run, transcript archived
   as `agent://run-N`), see [docs/WORLD-AGENT.md](docs/WORLD-AGENT.md).
-- `{"command": "spec", "name": "lisp"}` — an embedded reference standard
-  (development version): answers the identity and **all the
-  features** of the language archived under `docs/standards/<name>/`
-  in the GNU AI repo.  For `lisp` (Scheme): the R7RS report, canonical
-  URL <https://standards.scheme.org/official/r7rs.pdf>, sha256,
-  the 16 R7RS standard libraries, the language features, and everything
-  documented by <https://docs.scheme.org/> — the 75 SRFI
-  (srfi-0…srfi-175 with their `(srfi N)` library names and URLs) and
-  the 5 books (SICP, TYScheme, Schintro, Scheme Guide, Wikibooks).
+- `{"command": "spec", "name": "common-lisp"}` — an embedded reference standard
+  (ANSI X3.226-1994): answers the identity and **all the
+  features** of the language archived under `docs/standards/common-lisp/`
+  in the GNU AI repo.  For `common-lisp` (aliases `ansi-cl`, `cl`, `lisp`):
+  the ANSI Common Lisp standard, canonical URL
+  <https://www.lispworks.com/documentation/HyperSpec/Front/>, the 3
+  predefined packages (COMMON-LISP/CL, CL-USER, KEYWORD), the 26 CLHS
+  chapters, the language features (CLOS, conditions, LOOP, ...), and the
+  reference books (CLtL2, Practical Common Lisp, On Lisp, Let Over Lambda).
   Unknown name → `{"invalid": "spec"}`; missing `"name"` →
   `{"invalid": "name"}`.
 

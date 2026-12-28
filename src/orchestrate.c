@@ -743,7 +743,13 @@ shell_quote (char *dst, size_t dstsz, const char *s)
   if (dstsz == 0)
     return;
   dst[n++] = '\'';
-  for (const char *p = s; *p != '\0' && n + 3 < dstsz; p++)
+  /* SECURITY: reserve room for the worst case of one iteration (a
+   * quote expands to 4 bytes) PLUS the closing quote and the NUL
+   * written after the loop — the old bound (n + 3 < dstsz) let the
+   * closing '\''/NUL land one or two bytes past dstsz when a long
+   * run of quotes ended exactly at the limit (ASAN: stack-buffer-
+   * overflow, fetch url of ~550 quotes). */
+  for (const char *p = s; *p != '\0' && n + 5 < dstsz; p++)
     {
       if (*p == '\'')
         {
@@ -940,15 +946,14 @@ do_agents (void)
   eng.slot_len = n;
 }
 
-/* do_spec — {"command":"spec","name":"lisp"}: answer with the embedded
- * reference standard (version de developpement) that documents ALL
- * the features of the language, e.g. R7RS for Scheme with the 75
- * SRFI and the books of https://docs.scheme.org/.  The response body
- * is the generated table of src/spec_data.c (from docs/standards/r7rs/
- * in the GNU AI repo): identity of the document (url, sha256, size) and
- * its full scope (standard libraries, language features, SRFI
- * libraries, books), so a script can rely on it without fetching
- * the PDF. */
+/* do_spec — {"command":"spec","name":"common-lisp"}: answer with the embedded
+ * reference standard (ANSI X3.226-1994) that documents ALL the
+ * features of the language, e.g. ANSI Common Lisp with CLOS, the condition
+ * system and the CLHS chapters of https://www.lispworks.com/documentation/HyperSpec/.
+ * The response body is the generated table of src/spec_data.c (from
+ * docs/standards/common-lisp/ in the GNU AI repo): identity of the document
+ * (url, version) and its full scope (packages, CLHS chapters, language
+ * features, books), so a script can rely on it without fetching anything. */
 static void
 do_spec (const char *name)
 {
@@ -2265,12 +2270,23 @@ do_shard_llm (const struct orc_request *req)
     n_ids -= 0;
     /* decode the generated ids through the first shard */
     {
-      char tcmd[ORC_LLM_MAX_NEW * 6 + 32];
+      /* SECURITY: the buffer must hold every id (prompt + generated),
+      * and the loop must stop before tlen reaches sizeof tcmd — the
+      * old code let snprintf()'s return value run past the buffer,
+      * making "sizeof tcmd - tlen" wrap and smash the stack (ASAN:
+      * stack-buffer-overflow with 64 four-digit prompt tokens). */
+      char tcmd[(ORC_LLM_MAX_NEW + ORC_MAX_INPUT) * 6 + 32];
       int tlen = snprintf (tcmd, sizeof tcmd, "llm tok2text ");
 
       for (int i = 0; i < n_ids && tlen > 0; i++)
-        tlen += snprintf (tcmd + tlen, sizeof tcmd - (size_t) tlen,
-                          i ? ",%d" : "%d", ids[i]);
+        {
+          int w2 = snprintf (tcmd + tlen, sizeof tcmd - (size_t) tlen,
+                             i ? ",%d" : "%d", ids[i]);
+
+          if (w2 < 0 || tlen + w2 >= (int) sizeof tcmd)
+            break;                    /* never write past tcmd */
+          tlen += w2;
+        }
       if (tlen > 0)
         {
           struct orc_inst inst;
@@ -2285,10 +2301,17 @@ do_shard_llm (const struct orc_request *req)
     }
   }
 
-  w = snprintf (eng.slot, sizeof eng.slot,
-                "{\"command\": \"shard\", \"format\": \"llm\", "
-                "\"model\": \"%s\", \"shards\": %lld, \"tokens\": [",
-                req->model, nshards);
+  {
+    /* SECURITY: the model path is free-form user input; escape it or
+     * a quote/newline in it would break the one-line JSON response. */
+    char mesc[sizeof req->model * 6 + 1];
+
+    json_escape (req->model, mesc, sizeof mesc);
+    w = snprintf (eng.slot, sizeof eng.slot,
+                  "{\"command\": \"shard\", \"format\": \"llm\", "
+                  "\"model\": \"%s\", \"shards\": %lld, \"tokens\": [",
+                  mesc, nshards);
+  }
   if (w < 0 || (size_t) w >= sizeof eng.slot)
     goto too_long;
   off = (size_t) w;
@@ -2520,10 +2543,17 @@ do_shard (const struct orc_request *req)
       layer_lo = layer_hi + 1;
     }
 
-  w = snprintf (eng.slot, sizeof eng.slot,
-                "{\"command\": \"shard\", \"model\": \"%s\", "
-                "\"shards\": %lld, \"layers\": %d, \"output\": [",
-                req->model, nshards, lc);
+  {
+    /* SECURITY: escape the model path (free-form user input) before
+     * embedding it in the response JSON. */
+    char mesc[sizeof req->model * 6 + 1];
+
+    json_escape (req->model, mesc, sizeof mesc);
+    w = snprintf (eng.slot, sizeof eng.slot,
+                  "{\"command\": \"shard\", \"model\": \"%s\", "
+                  "\"shards\": %lld, \"layers\": %d, \"output\": [",
+                  mesc, nshards, lc);
+  }
   if (w < 0 || (size_t) w >= sizeof eng.slot)
     {
       slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
@@ -2892,9 +2922,15 @@ do_canary (const struct orc_request *req)
   /* persist the canary probe as its own 1-instance run row */
   {
     char craw[ORC_MAX_LINE];
-    int cw = snprintf (craw, sizeof craw,
-                       "{\"instances\": 1, \"topologies\": [\"canary:%s\"],"
-                       " \"input\": [", req->model);
+    char mesc[sizeof req->model * 6 + 1];
+    int cw;
+
+    /* SECURITY: escape the model path — it is free-form user input
+     * and lands verbatim in the persisted descriptor JSON. */
+    json_escape (req->model, mesc, sizeof mesc);
+    cw = snprintf (craw, sizeof craw,
+                   "{\"instances\": 1, \"topologies\": [\"canary:%s\"],"
+                   " \"input\": [", mesc);
     /* keep it simple: the raw probe descriptor is not reused, the
      * canary row carries the model name as topology */
     if (cw > 0 && (size_t) cw < sizeof craw)

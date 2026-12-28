@@ -50,8 +50,8 @@ check '(history)'                           '"run_id"'
 check '(metrics)'                           'gnuai_fleet_online'
 check '(queue)'                             '"queue"'
 check '(watch)'                              '"run_id"'
-check '(spec "lisp")'                      '"srfi_count": 75'
-check '(spec #:name "lisp")'                 '"spec": "lisp"'
+check '(spec "common-lisp")'                      '"spec": "common-lisp"'
+check '(spec #:name "common-lisp")'                 '"spec": "common-lisp"'
 check '(run #:instances 1 #:topologies ("2,4,1") #:input (0.5 0.3) #:aggregate mean)' '"run_id": 1'
 check '(run #:instances 1 #:topologies ("2,4,1") #:input (1/2 0.25 -3) #:aggregate (quote mean))' '"run_id":'  # rationals + quote
 check '(run #:instances 1 #:topologies ("2,4,1") #:input (0.5) #:aggregate majority #:priority 5)' '"run_id":'
@@ -67,7 +67,7 @@ check '(cancel #:run_id 1)'                  ''
 # --- Lisp spellings: quote and (quote ...) ---------------------------
 check "'(status)"                            '"run_id":'
 check '(quote status)'                      '"run_id":'
-check "'(spec \"lisp\")"                     '"srfi_count": 75'
+check "'(spec \"common-lisp\")"                     '"spec": "common-lisp"'
 check "(quote (spec))"                       '{"invalid": "quote"}'  # quote of a list: clean rejection
 
 # --- comments ----------------------------------------------------------
@@ -93,7 +93,7 @@ check '#| imbrique #| deux |# un |# (status)'    '"run_id":'
 check '`(status)'                                '"run_id":'
 check '(run #:instances #x1 #:topologies ("2,4,1") #:input (#b1010 #o17 2d1 1.5e1 1/3) #:aggregate mean)' '"run_id":'
 check '(run :instances 1 :topologies ("2,4,1") :input (0.5) :aggregate :mean)' '"run_id":'
-check '(spec :name "lisp")'                      '"srfi_count": 75'
+check '(spec :name "common-lisp")'                      '"spec": "common-lisp"'
 check '(agents)'                                 '"count": 72'
 check "(quote (spec))"                           '{"invalid": "quote"}'
 check '(run #:instances 1 #:topologies ("2,4,1") #:input (0.5) #:aggregate |mean value|)' '{"invalid": "aggregate"}'
