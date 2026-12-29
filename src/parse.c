@@ -356,8 +356,6 @@ orc_parse (const char *line, size_t len,
                   req->has_idle = true;
                 }
               req->autoscale_set = true;
-              if (strcmp (keybuf, "target") != 0)
-                req->autoscale_set = true;
             }
           }
           if (strcmp (keybuf, "target") == 0

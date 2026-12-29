@@ -36,6 +36,11 @@ const char *parse_string (struct scanner *sc, size_t *len_out);
 int skip_value (struct scanner *sc, size_t *start_out, size_t *end_out);
 const char *copy_raw (struct scanner *sc, size_t start, size_t end);
 
+/* UTF-8 / JSON escaping shared by the engine and the agent (used to
+ * be duplicated as static copies in orchestrate.c and agent.c). */
+int utf8_seq_len (const unsigned char *p);
+void json_escape (const char *in, char *out, size_t cap);
+
 /* descriptor.c */
 void set_detail (struct orc_request *req, const char *key);
 int parse_descriptor (struct scanner *sc, struct orc_request *req);

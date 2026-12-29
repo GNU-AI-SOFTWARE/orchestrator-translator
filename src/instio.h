@@ -77,9 +77,6 @@ int orc_instio_per_node (const struct orc_instio *io);
  * real number of /llm nodes (per_node = fleet/nodes). */
 void orc_instio_set_fleet (struct orc_instio *io, int fleet);
 
-/* Node index (0-based) owning global instance ID. */
-int orc_inst_node_of (const struct orc_instio *io, int id);
-
 /* Phase 4.3 (autoscaling): scale the online fleet to TARGET (clamped
  * to [1, fleet]).  Scale up mounts the missing /llm<N> (node mode with
  * mount enabled; other modes just count).  Scale down detaches the

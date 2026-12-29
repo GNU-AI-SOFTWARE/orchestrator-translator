@@ -24,6 +24,7 @@
 #include "contract_internal.h"
 
 #include <ctype.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -226,11 +227,6 @@ s_value (struct ssc *sc)
         }
       break;
     }
-  if (c == '\'' || c == '`' || c == ',')
-    {
-      /* only '#' remains possible here (handled below) */
-      return v;
-    }
   if (c == '#')
     {
           if (sc->pos + 1 >= sc->len)
@@ -421,19 +417,36 @@ s_value (struct ssc *sc)
     tok = s_arena (sc, sc->s + start, sc->pos - start);
     if (tok == NULL)
       return v;
-    /* CL decimal exponent 'd'/'D' -> 'e' for strtod */
+    /* CL decimal exponent 'd'/'D' -> 'e' for strtod — but ONLY when
+     * the token really is a number in d-exponent form: the rewrite is
+     * applied tentatively and kept only when the mutated token parses
+     * fully as a number AND the original did not (so hex literals
+     * like 0x1d5 keep their strtod value).  A plain symbol such as
+     * "9d" must stay a symbol — never mutate it. */
     {
       char *dp = strchr (tok, 'd');
       char *dP = strchr (tok, 'D');
       char *p = dp ? dp : dP;
+      bool num_start = tok[0] == '+' || tok[0] == '-' || tok[0] == '.'
+                       || isdigit ((unsigned char) tok[0]);
 
-      if (p != NULL && p != tok && isdigit ((unsigned char) p[-1]))
+      if (p != NULL && num_start)
         {
-          /* copy with d->e into the arena */
-          size_t len = sc->pos - start;
-          char *mut = (char *) tok;
-          mut[p - tok] = 'e';
-          (void) len;
+          char saved = *p;
+
+          d = strtod (tok, &end);
+          if (end == tok || *end != '\0')
+            {
+              /* not already a plain number: try the d->e form */
+              *(char *) p = 'e';
+              d = strtod (tok, &end);
+              if (end != tok && *end == '\0')
+                {
+                  v.kind = SVAL_NUM; v.num = d;
+                  return v;
+                }
+              *p = saved;               /* not a d-exponent number */
+            }
         }
     }
     d = strtod (tok, &end);

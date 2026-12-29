@@ -207,86 +207,6 @@ io_inst_begin (int id, struct orc_inst *inst)
   return rc;
 }
 
-/* utf8_seq_len — length (1..4) of the valid UTF-8 sequence starting
- * at P, or 0 when P does not start one (invalid lead byte, bad
- * continuation, overlong form, surrogate, > U+10FFFF).  Reads never
- * go past the NUL terminator: every continuation check short-circuits
- * on the NUL. */
-static int
-utf8_seq_len (const unsigned char *p)
-{
-  unsigned char c = p[0];
-
-  if (c < 0x80)
-    return 1;
-  if (c >= 0xC2 && c <= 0xDF)
-    return (p[1] & 0xC0) == 0x80 ? 2 : 0;
-  if (c == 0xE0)
-    return (p[1] >= 0xA0 && p[1] <= 0xBF && (p[2] & 0xC0) == 0x80) ? 3 : 0;
-  if (c >= 0xE1 && c <= 0xEC)
-    return ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) ? 3 : 0;
-  if (c == 0xED)                       /* exclude surrogates U+D800..DFFF */
-    return (p[1] >= 0x80 && p[1] <= 0x9F && (p[2] & 0xC0) == 0x80) ? 3 : 0;
-  if (c >= 0xEE && c <= 0xEF)
-    return ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) ? 3 : 0;
-  if (c == 0xF0)
-    return (p[1] >= 0x90 && p[1] <= 0xBF && (p[2] & 0xC0) == 0x80
-            && (p[3] & 0xC0) == 0x80) ? 4 : 0;
-  if (c >= 0xF1 && c <= 0xF3)
-    return ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80
-            && (p[3] & 0xC0) == 0x80) ? 4 : 0;
-  if (c == 0xF4)                       /* exclude > U+10FFFF */
-    return (p[1] >= 0x80 && p[1] <= 0x8F && (p[2] & 0xC0) == 0x80
-            && (p[3] & 0xC0) == 0x80) ? 4 : 0;
-  return 0;
-}
-
-/* Escape IN into OUT as the body of a JSON string (no surrounding
- * quotes), bounded by CAP and always NUL-terminated.  Topologies are
- * free-form strings from the task descriptor: emitting them raw in
- * the status JSON would break the line as soon as one contains a
- * quote.  ORC_MAX_TOPOLOGY * 6 + 1 covers the worst case.  Bytes that
- * do not form a valid UTF-8 sequence become \uFFFD — the response
- * line must stay valid UTF-8 JSON. */
-static void
-json_escape (const char *in, char *out, size_t cap)
-{
-  size_t n = 0;
-
-  for (const unsigned char *p = (const unsigned char *) in;
-       *p != '\0' && n + 7 < cap; p++)
-    {
-      unsigned char c = *p;
-
-      switch (c)
-        {
-        case '"':  out[n++] = '\\'; out[n++] = '"';  break;
-        case '\\': out[n++] = '\\'; out[n++] = '\\'; break;
-        case '\n': out[n++] = '\\'; out[n++] = 'n';  break;
-        case '\r': out[n++] = '\\'; out[n++] = 'r';  break;
-        case '\t': out[n++] = '\\'; out[n++] = 't';  break;
-        default:
-          if (c < 0x20)
-            n += (size_t) snprintf (out + n, cap - n, "\\u%04x", c);
-          else
-            {
-              int sl = utf8_seq_len (p);
-
-              if (sl > 0)
-                {
-                  memcpy (out + n, p, (size_t) sl);
-                  n += (size_t) sl;
-                  p += sl - 1;
-                }
-              else
-                n += (size_t) snprintf (out + n, cap - n, "\\uFFFD");
-            }
-          break;
-        }
-    }
-  out[n] = '\0';
-}
-
 /* utf8_sanitize_into — copy IN to OUT replacing every byte that does
  * not begin a valid UTF-8 sequence with the escaped U+FFFD, bounded by
  * CAP and NUL-terminated.  Used where an already-JSON fragment (a
@@ -379,16 +299,6 @@ build_status_into (char *buf, size_t cap)
         return 0;
       n += (size_t) w;
     }
-  /* phase 4.1: per-node placement counts of the last run */
-  {
-    int nodes = io_nodes () > 0 ? io_nodes () : 1;
-    int counts[ORC_MAX_INSTANCES];
-
-    memset (counts, 0, sizeof counts);
-    for (int i = 0; i < eng.n_instances && i < ORC_MAX_INSTANCES; i++)
-      if (eng.inst[i].ok && eng.inst[i].node < nodes)
-        counts[eng.inst[i].node]++;
-  }
   w = snprintf (buf + n, cap - n, "]");
   if (w < 0 || (size_t) w >= cap - n)
     return 0;
@@ -3377,11 +3287,6 @@ do_autoscale (const struct orc_request *req)
   /* The caller holds eng.lock. */
   int w;
 
-  if (req->autoscale_set && req->command == ORC_CMD_AUTOSCALE)
-    {
-      /* "enabled" sets both autolearn_set and autoscale flags; only
-       * apply the fields meaningful here. */
-    }
   if (req->has_min)
     eng.min_online = (int) req->min_online;
   if (req->has_max)

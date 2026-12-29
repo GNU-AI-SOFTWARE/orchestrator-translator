@@ -27,6 +27,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -447,9 +448,29 @@ put_json_str (char *buf, size_t len, size_t cap, const char *s)
   return len;
 }
 
-/* Submit one instruction, return its status. */
+/* appendf — vsnprintf FMT at BUF + *N (buffer capacity CAP), advancing
+ * *N on success; returns false when the formatted text does not fit
+ * (the caller refuses the write as ORC_ST_INVALID). */
+static bool
+appendf (char *buf, size_t cap, size_t *n, const char *fmt, ...)
+{
+  va_list ap;
+  int w;
+
+  if (*n >= cap)
+    return false;
+  va_start (ap, fmt);
+  w = vsnprintf (buf + *n, cap - *n, fmt, ap);
+  va_end (ap);
+  if (w < 0 || (size_t) w >= cap - *n)
+    return false;
+  *n += (size_t) w;
+  return true;
+}
+
+/* Submit one instruction, return its status.  Caller holds db->lock. */
 static enum orc_storage_status
-db_submit (struct orc_db *db, const char *line, long long *id)
+db_submit_locked (struct orc_db *db, const char *line, long long *id)
 {
   char resp[ORC_DB_RESP_MAX];
 
@@ -461,28 +482,38 @@ db_submit (struct orc_db *db, const char *line, long long *id)
     }
   return interpret (resp, id);
 }
+
+/* Submit one instruction, return its status.  db->lock serializes
+ * EVERY round trip: the shared fd/pipe pair would otherwise race
+ * between the command thread and the agent/worker threads. */
+static enum orc_storage_status
+db_submit (struct orc_db *db, const char *line, long long *id)
+{
+  enum orc_storage_status st;
+
+  pthread_mutex_lock (&db->lock);
+  st = db_submit_locked (db, line, id);
+  pthread_mutex_unlock (&db->lock);
+  return st;
+}
 enum orc_storage_status
 orc_db_write_run (struct orc_db *db, const struct orc_run_row *row,
                   long long *id)
 {
   char line[ORC_DB_LINE_MAX];
-  size_t n;
-  int w;
+  size_t n = 0;
 
   /* descriptor is verbatim JSON by construction; aggregate_strategy
    * is escaped like any string field. */
-  w = snprintf (line, sizeof line,
+  if (!appendf (line, sizeof line, &n,
                 "{\"table\": \"runs\", \"row\": "
                 "{\"descriptor\": %s, \"aggregate_strategy\": ",
-                row->descriptor);
-  if (w < 0 || (size_t) w >= sizeof line)
+                row->descriptor))
     return ORC_ST_INVALID;
-  n = (size_t) w;
   n = put_json_str (line, n, sizeof line, row->aggregate_strategy);
   if (n == 0)
     return ORC_ST_INVALID;
-  w = snprintf (line + n, sizeof line - n, "}}");
-  if (w < 0 || (size_t) w >= sizeof line - n)
+  if (!appendf (line, sizeof line, &n, "}}"))
     return ORC_ST_INVALID;
   return db_submit (db, line, id);
 }
@@ -492,41 +523,30 @@ orc_db_write_instance (struct orc_db *db, const struct orc_inst_row *row,
                        long long *id)
 {
   char line[ORC_DB_LINE_MAX];
-  size_t n;
-  int w;
+  size_t n = 0;
 
-  w = snprintf (line, sizeof line,
+  if (!appendf (line, sizeof line, &n,
                 "{\"table\": \"run_instances\", \"row\": "
                 "{\"run_id\": %lld, \"topology\": ",
-                row->run_id);
-  if (w < 0 || (size_t) w >= sizeof line)
+                row->run_id))
     return ORC_ST_INVALID;
-  n = (size_t) w;
   n = put_json_str (line, n, sizeof line, row->topology);
   if (n == 0)
     return ORC_ST_INVALID;
   /* input/output are JSON vectors rendered by orc_storage_json_vector
    * (or "null"): they are already valid JSON, kept verbatim. */
-  w = snprintf (line + n, sizeof line - n,
+  if (!appendf (line, sizeof line, &n,
                 ", \"input\": %s, \"output\": %s, \"status\": ",
                 row->input != NULL ? row->input : "null",
-                row->output != NULL ? row->output : "null");
-  if (w < 0 || (size_t) w >= sizeof line - n)
+                row->output != NULL ? row->output : "null"))
     return ORC_ST_INVALID;
-  n += (size_t) w;
   n = put_json_str (line, n, sizeof line, row->status);
   if (n == 0)
     return ORC_ST_INVALID;
   if (row->has_score)                       /* phase A4 */
-    {
-      w = snprintf (line + n, sizeof line - n, ", \"score\": %.6f",
-                    row->score);
-      if (w < 0 || (size_t) w >= sizeof line - n)
-        return ORC_ST_INVALID;
-      n += (size_t) w;
-    }
-  w = snprintf (line + n, sizeof line - n, "}}");
-  if (w < 0 || (size_t) w >= sizeof line - n)
+    if (!appendf (line, sizeof line, &n, ", \"score\": %.6f", row->score))
+      return ORC_ST_INVALID;
+  if (!appendf (line, sizeof line, &n, "}}"))
     return ORC_ST_INVALID;
   return db_submit (db, line, id);
 }
@@ -541,41 +561,34 @@ orc_db_write_training (struct orc_db *db, const struct orc_training_row *row,
                        long long *id)
 {
   static char line[ORC_DB_TRAIN_LINE_MAX];
-  size_t n;
-  int w;
+  size_t n = 0;
   enum orc_storage_status st;
 
-  /* static buffer: serialize against the command thread */
+  /* static buffer: serialize against the command thread; the lock is
+   * held through the submit because db_submit_locked reads LINE. */
   pthread_mutex_lock (&db->lock);
 
-  w = snprintf (line, sizeof line,
+  if (!appendf (line, sizeof line, &n,
                 "{\"table\": \"training_data\", \"row\": "
-                "{\"source_url\": ");
-  if (w < 0 || (size_t) w >= sizeof line)
+                "{\"source_url\": "))
     goto out;
-  n = (size_t) w;
   n = put_json_str (line, n, sizeof line, row->source_url);
   if (n == 0)
     goto out;
-  w = snprintf (line + n, sizeof line - n,
-                ", \"http_status\": %ld, \"content\": ", row->http_status);
-  if (w < 0 || (size_t) w >= sizeof line - n)
+  if (!appendf (line, sizeof line, &n,
+                ", \"http_status\": %ld, \"content\": ", row->http_status))
     goto out;
-  n += (size_t) w;
   n = put_json_str (line, n, sizeof line, row->content);
   if (n == 0)
     goto out;
-  w = snprintf (line + n, sizeof line - n, ", \"checksum\": ");
-  if (w < 0 || (size_t) w >= sizeof line - n)
+  if (!appendf (line, sizeof line, &n, ", \"checksum\": "))
     goto out;
-  n += (size_t) w;
   n = put_json_str (line, n, sizeof line, row->checksum);
   if (n == 0)
     goto out;
-  w = snprintf (line + n, sizeof line - n, "}}");
-  if (w < 0 || (size_t) w >= sizeof line - n)
+  if (!appendf (line, sizeof line, &n, "}}"))
     goto out;
-  st = db_submit (db, line, id);
+  st = db_submit_locked (db, line, id);
   pthread_mutex_unlock (&db->lock);
   return st;
 out:
@@ -588,32 +601,26 @@ orc_db_write_incident (struct orc_db *db, const struct orc_incident_row *row,
                        long long *id)
 {
   char line[ORC_DB_LINE_MAX];
-  size_t n;
-  int w;
+  size_t n = 0;
 
-  w = snprintf (line, sizeof line,
+  if (!appendf (line, sizeof line, &n,
                 "{\"table\": \"incidents\", \"row\": "
                 "{\"run_id\": %lld, \"instance_id\": ",
-                row->run_id);
-  if (w < 0 || (size_t) w >= sizeof line)
+                row->run_id))
     return ORC_ST_INVALID;
-  n = (size_t) w;
   if (row->instance_id > 0)
-    w = snprintf (line + n, sizeof line - n, "%lld", row->instance_id);
-  else
-    w = snprintf (line + n, sizeof line - n, "null");
-  if (w < 0 || (size_t) w >= sizeof line - n)
+    {
+      if (!appendf (line, sizeof line, &n, "%lld", row->instance_id))
+        return ORC_ST_INVALID;
+    }
+  else if (!appendf (line, sizeof line, &n, "null"))
     return ORC_ST_INVALID;
-  n += (size_t) w;
-  w = snprintf (line + n, sizeof line - n, ", \"kind\": ");
-  if (w < 0 || (size_t) w >= sizeof line - n)
+  if (!appendf (line, sizeof line, &n, ", \"kind\": "))
     return ORC_ST_INVALID;
-  n += (size_t) w;
   n = put_json_str (line, n, sizeof line, row->kind);
   if (n == 0)
     return ORC_ST_INVALID;
-  w = snprintf (line + n, sizeof line - n, "}}");
-  if (w < 0 || (size_t) w >= sizeof line - n)
+  if (!appendf (line, sizeof line, &n, "}}"))
     return ORC_ST_INVALID;
   return db_submit (db, line, id);
 }
@@ -628,22 +635,20 @@ orc_db_select (struct orc_db *db, const char *table,
 {
   static char resp[256u * 1024u];
   char line[512];
-  size_t n;
-  int w;
+  size_t n = 0;
   enum orc_storage_status st = ORC_ST_INVALID;
 
   /* static response buffer: serialize against the worker thread and
-   * the command thread, both of which select through here */
+   * the command thread, both of which select through here; the lock
+   * is held through the round trip because db_roundtrip reads RESP. */
   pthread_mutex_lock (&db->lock);
 
   /* SECURITY: the table name is data, never syntax — it goes through
    * the same JSON string escaper as the values (the agent db_select
    * tool feeds a table name extracted from LLM output; a quote in it
    * must not break out of the instruction line). */
-  w = snprintf (line, sizeof line, "{\"select\": ");
-  if (w < 0 || (size_t) w >= sizeof line)
+  if (!appendf (line, sizeof line, &n, "{\"select\": "))
     goto out;
-  n = (size_t) w;
   n = put_json_str (line, n, sizeof line, table);
   if (n == 0)
     goto out;
@@ -662,23 +667,17 @@ orc_db_select (struct orc_db *db, const char *table,
          through the same JSON string escaper as the values, and a
          non-numeric value is emitted as an escaped JSON string — a
          quote in where_val can no longer break out of the instruction. */
-      w = snprintf (line + n, sizeof line - n, ", \"where\": {");
-      if (w < 0 || (size_t) w >= sizeof line - n)
+      if (!appendf (line, sizeof line, &n, ", \"where\": {"))
         goto out;
-      n += (size_t) w;
       n = put_json_str (line, n, sizeof line, where_col);
       if (n == 0)
         goto out;
-      w = snprintf (line + n, sizeof line - n, ": ");
-      if (w < 0 || (size_t) w >= sizeof line - n)
+      if (!appendf (line, sizeof line, &n, ": "))
         goto out;
-      n += (size_t) w;
       if (is_num)
         {
-          w = snprintf (line + n, sizeof line - n, "%s", where_val);
-          if (w < 0 || (size_t) w >= sizeof line - n)
+          if (!appendf (line, sizeof line, &n, "%s", where_val))
             goto out;
-          n += (size_t) w;
         }
       else
         {
@@ -686,30 +685,14 @@ orc_db_select (struct orc_db *db, const char *table,
           if (n == 0)
             goto out;
         }
-      w = snprintf (line + n, sizeof line - n, "}");
-      if (w < 0 || (size_t) w >= sizeof line - n)
+      if (!appendf (line, sizeof line, &n, "}"))
         goto out;
-      n += (size_t) w;
     }
-  w = snprintf (line + n, sizeof line - n, ", \"limit\": %ld", limit);
-  if (w < 0 || (size_t) w >= sizeof line - n)
+  if (!appendf (line, sizeof line, &n, ", \"limit\": %ld", limit))
     goto out;
-  n += (size_t) w;
-  if (order_desc)
-    {
-      w = snprintf (line + n, sizeof line - n,
-                    ", \"order\": \"id DESC\"}");
-      if (w < 0 || (size_t) w >= sizeof line - n)
-        goto out;
-      n += (size_t) w;
-    }
-  else
-    {
-      w = snprintf (line + n, sizeof line - n, "}");
-      if (w < 0 || (size_t) w >= sizeof line - n)
-        goto out;
-      n += (size_t) w;
-    }
+  if (!appendf (line, sizeof line, &n, order_desc
+                ? ", \"order\": \"id DESC\"}" : "}"))
+    goto out;
 
   if (db_roundtrip (db, line, resp, sizeof resp) < 0)
     {
@@ -766,22 +749,18 @@ orc_db_write_aggregator (struct orc_db *db,
                          long long *id)
 {
   char line[1024];
-  size_t n;
-  int w;
+  size_t n = 0;
 
-  w = snprintf (line, sizeof line,
+  if (!appendf (line, sizeof line, &n,
                 "{\"table\": \"aggregator_state\", \"row\": "
-                "{\"topology\": ");
-  if (w < 0 || (size_t) w >= sizeof line)
+                "{\"topology\": "))
     return ORC_ST_INVALID;
-  n = (size_t) w;
   n = put_json_str (line, n, sizeof line, row->topology);
   if (n == 0)
     return ORC_ST_INVALID;
-  w = snprintf (line + n, sizeof line - n,
+  if (!appendf (line, sizeof line, &n,
                 ", \"weight\": %.6f, \"version\": %lld}}",
-                row->weight, row->version);
-  if (w < 0 || (size_t) w >= sizeof line - n)
+                row->weight, row->version))
     return ORC_ST_INVALID;
   return db_submit (db, line, id);
 }

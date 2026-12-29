@@ -64,19 +64,22 @@ static const char *const agent_tools[] = {
 };
 #define AGENT_NTOOLS ((int) (sizeof agent_tools / sizeof agent_tools[0]))
 
-static long long agent_runs_total;
-static long long agent_turns_total;
-static long long agent_budget_exceeded_total;
+/* Atomic: written under agent_lock from agent sessions but read by
+ * the metrics command under eng.lock — a plain increment would race
+ * (TSan). */
+static _Atomic long long agent_runs_total;
+static _Atomic long long agent_turns_total;
+static _Atomic long long agent_budget_exceeded_total;
 
 void
 orc_agent_stats (long long *runs, long long *turns, long long *budget_exceeded)
 {
   if (runs)
-    *runs = agent_runs_total;
+    *runs = atomic_load (&agent_runs_total);
   if (turns)
-    *turns = agent_turns_total;
+    *turns = atomic_load (&agent_turns_total);
   if (budget_exceeded)
-    *budget_exceeded = agent_budget_exceeded_total;
+    *budget_exceeded = atomic_load (&agent_budget_exceeded_total);
 }
 
 static bool
@@ -181,33 +184,40 @@ agent_exec_tool (struct orc_instio *io, struct orc_storage *st,
           snprintf (res, res_cap, "{\"error\": \"missing table\"}");
           return -1;
         }
-      stt = orc_storage_select (st, table, NULL, NULL, 16,
-                                res + 32, res_cap - 32, &count);
-      if (stt != ORC_ST_OK && stt != ORC_ST_EMPTY)
-        {
-          snprintf (res, res_cap, "{\"error\": \"select failed\"}");
-          return -1;
-        }
+      /* The rows body is selected into its OWN buffer first: writing
+       * the head into RES while the body sits at RES+32 corrupts the
+       * body whenever the head is longer than 32 bytes (long table
+       * names), and the old in-place memmove could write the closing
+       * NUL one byte past RES.  Static: agent_lock serializes. */
       {
-        int w = snprintf (res, res_cap,
-                          "{\"ok\": true, \"table\": \"%s\", \"count\": %ld, "
-                          "\"rows\": [", table, count);
+        static char body[64 * 1024];
 
-        if (w < 0 || (size_t) w >= res_cap)
-          return -1;
-        /* rows body was written at res+32 above; move it after the head */
-        size_t head = (size_t) w;
-        size_t body_len = strlen (res + 32);
+        stt = orc_storage_select (st, table, NULL, NULL, 16,
+                                  body, sizeof body, &count);
+        if (stt != ORC_ST_OK && stt != ORC_ST_EMPTY)
+          {
+            snprintf (res, res_cap, "{\"error\": \"select failed\"}");
+            return -1;
+          }
+        {
+          int w = snprintf (res, res_cap,
+                            "{\"ok\": true, \"table\": \"%s\", \"count\": %ld, "
+                            "\"rows\": [", table, count);
+          size_t head, body_len;
 
-        if (head + body_len + 2 > res_cap)
-          body_len = res_cap - head - 2;
-        memmove (res + head, res + 32, body_len);
-        head += body_len;
-        if (head + 2 > res_cap)
-          return -1;
-        memcpy (res + head, "]}", 2);
-        head += 2;
-        res[head] = '\0';
+          if (w < 0 || (size_t) w >= res_cap)
+            return -1;
+          head = (size_t) w;
+          body_len = strlen (body);
+          /* clamp so head + body + "]}" + NUL always fits */
+          if (head + body_len + 3 > res_cap)
+            body_len = res_cap - head - 3;
+          memcpy (res + head, body, body_len);
+          head += body_len;
+          memcpy (res + head, "]}", 2);
+          head += 2;
+          res[head] = '\0';
+        }
       }
       return 0;
     }
@@ -239,8 +249,13 @@ agent_exec_tool (struct orc_instio *io, struct orc_storage *st,
           /* extract row fields: source_url, content, checksum */
           struct orc_training_row row;
           long long id = 0;
-          char url[512] = "", content[ORC_MAX_LINE] = "", sum[65] = "";
+          /* static: agent_lock serializes sessions, and the engine
+           * thread has a small stack on Hurd */
+          static char content[ORC_MAX_LINE];
+          char url[512] = "", sum[65] = "";
           const char *f;
+
+          content[0] = '\0';
 
           memset (&row, 0, sizeof row);
           f = strstr (args_json, "\"source_url\"");
@@ -349,7 +364,10 @@ agent_exec_tool (struct orc_instio *io, struct orc_storage *st,
           return -1;
         }
       {
-        int fd = open (node, O_RDONLY);
+        /* SECURITY: O_NOFOLLOW — a symlink at NODE (even under the
+         * instance tree) must never be followed: without it open(2)
+         * reads THROUGH the link to an arbitrary target. */
+        int fd = open (node, O_RDONLY | O_NOFOLLOW);
         ssize_t r;
 
         if (fd < 0)
@@ -463,8 +481,11 @@ agent_exec_tool (struct orc_instio *io, struct orc_storage *st,
     {
       /* args: {"node": "/tmp/gnuai-agent/...", "data": "..."} — the
        * ONLY writable prefix; everything else is a clean refusal. */
-      char node[512] = "", data[60000] = "";
+      char node[512] = "";
+      static char data[60000];    /* agent_lock serializes sessions */
       const char *t = strstr (args_json, "\"node\"");
+
+      data[0] = '\0';
 
       if (t != NULL)
         {
@@ -610,86 +631,6 @@ agent_read_state (struct orc_instio *io, struct orc_inst *inst,
   return len;
 }
 
-/* utf8_seq_len — length (2..4) of the valid UTF-8 sequence starting
- * at P, or 0 when P does not start one (invalid lead byte, bad
- * continuation, overlong form, surrogate, > U+10FFFF).  JSON output
- * must be valid UTF-8, so invalid bytes are never echoed raw. */
-static int
-utf8_seq_len (const unsigned char *p)
-{
-  unsigned char c = p[0];
-
-  if (c < 0x80)
-    return 1;
-  if (c >= 0xC2 && c <= 0xDF)
-    return (p[1] & 0xC0) == 0x80 ? 2 : 0;
-  if (c == 0xE0)
-    return (p[1] >= 0xA0 && p[1] <= 0xBF && (p[2] & 0xC0) == 0x80) ? 3 : 0;
-  if (c >= 0xE1 && c <= 0xEC)
-    return ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) ? 3 : 0;
-  if (c == 0xED)                       /* exclude surrogates U+D800..DFFF */
-    return (p[1] >= 0x80 && p[1] <= 0x9F && (p[2] & 0xC0) == 0x80) ? 3 : 0;
-  if (c >= 0xEE && c <= 0xEF)
-    return ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) ? 3 : 0;
-  if (c == 0xF0)
-    return (p[1] >= 0x90 && p[1] <= 0xBF && (p[2] & 0xC0) == 0x80
-            && (p[3] & 0xC0) == 0x80) ? 4 : 0;
-  if (c >= 0xF1 && c <= 0xF3)
-    return ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80
-            && (p[3] & 0xC0) == 0x80) ? 4 : 0;
-  if (c == 0xF4)                       /* exclude > U+10FFFF */
-    return (p[1] >= 0x80 && p[1] <= 0x8F && (p[2] & 0xC0) == 0x80
-            && (p[3] & 0xC0) == 0x80) ? 4 : 0;
-  return 0;
-}
-
-/* agent_json_escape — IN into OUT as the body of a JSON string,
- * bounded by CAP and always NUL-terminated (same rules as the
- * engine's json_escape; kept local so agent.c stays self-contained).
- * SECURITY: bytes that do not form a valid UTF-8 sequence are
- * replaced by U+FFFD (escaped) — echoing them raw would make the
- * response line invalid UTF-8/JSON. */
-static void
-agent_json_escape (const char *in, char *out, size_t cap)
-{
-  size_t n = 0;
-
-  for (const unsigned char *p = (const unsigned char *) in;
-       *p != '\0' && n + 7 < cap; p++)
-    {
-      unsigned char c = *p;
-
-      switch (c)
-        {
-        case '"':  out[n++] = '\\'; out[n++] = '"';  break;
-        case '\\': out[n++] = '\\'; out[n++] = '\\'; break;
-        case '\n': out[n++] = '\\'; out[n++] = 'n';  break;
-        case '\r': out[n++] = '\\'; out[n++] = 'r';  break;
-        case '\t': out[n++] = '\\'; out[n++] = 't';  break;
-        default:
-          if (c < 0x20)
-            n += (size_t) snprintf (out + n, cap - n, "\\u%04x", c);
-          else if (c < 0x80)
-            out[n++] = (char) c;
-          else
-            {
-              int sl = utf8_seq_len (p);
-
-              if (sl > 0 && n + (size_t) sl + 1 < cap)
-                {
-                  memcpy (out + n, p, (size_t) sl);
-                  n += (size_t) sl;
-                  p += sl - 1;
-                }
-              else
-                n += (size_t) snprintf (out + n, cap - n, "\\uFFFD");
-            }
-          break;
-        }
-    }
-  out[n] = '\0';
-}
-
 int
 orc_agent_run (struct orc_instio *io, struct orc_storage *st,
                const struct orc_request *req, char *slot, size_t cap)
@@ -748,7 +689,7 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
   run_row.aggregate_strategy = "mean";
   if (orc_storage_write_run (st, &run_row, &run_id) != ORC_ST_OK)
     return (int) orc_response_invalid (slot, cap, ORC_INVALID_VALUE, "run");
-  agent_runs_total++;
+  atomic_fetch_add (&agent_runs_total, 1);
 
   trace[0] = '\0';
 
@@ -770,11 +711,16 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
       const char *aj;
       size_t aj_len;
       char tname[32] = "";
-      char targs[ORC_MAX_LINE];
+      /* static: agent_lock serializes sessions, and the engine thread
+       * has a small stack on Hurd */
+      static char targs[ORC_MAX_LINE];
       size_t targs_len = 0;
       struct scanner sc;
-      char scratch[ORC_SCRATCH];
+      static char scratch[ORC_SCRATCH];
       int w;
+
+      targs[0] = '\0';
+      targs_len = 0;
 
       if (agent_now_s () >= deadline)
         {
@@ -885,7 +831,7 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
       if (spent > budget)
         {
           state_str = "budget_exceeded";
-          agent_budget_exceeded_total++;
+          atomic_fetch_add (&agent_budget_exceeded_total, 1);
           break;
         }
 
@@ -983,7 +929,7 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
           }
 
         /* record the turn in the trace BEFORE executing the tool */
-        agent_turns_total++;
+        atomic_fetch_add (&agent_turns_total, 1);
         w = snprintf (trace + trace_len, sizeof trace - trace_len,
                       "%s{\"turn\": %d, \"tool\": \"%s\"}",
                       trace_len ? "," : "", turns, tname);
@@ -1004,7 +950,7 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
         if (spent > budget)
           {
             state_str = "budget_exceeded";
-            agent_budget_exceeded_total++;
+            atomic_fetch_add (&agent_budget_exceeded_total, 1);
             break;
           }
       }
@@ -1016,7 +962,7 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
   {
     struct orc_training_row row;
     char sum[65];
-    char content[AGENT_TRACE_MAX + 128];
+    static char content[AGENT_TRACE_MAX + 128];  /* agent_lock holds */
     long long id = 0;
     char url[64];
 
@@ -1046,8 +992,8 @@ orc_agent_run (struct orc_instio *io, struct orc_storage *st,
     static char goal_esc[sizeof req->goal * 6];
     static char answer_esc[1024 * 6];   /* answer is char[1024] */
 
-    agent_json_escape (req->goal, goal_esc, sizeof goal_esc);
-    agent_json_escape (answer, answer_esc, sizeof answer_esc);
+    json_escape (req->goal, goal_esc, sizeof goal_esc);
+    json_escape (answer, answer_esc, sizeof answer_esc);
     w = snprintf (slot + off, cap - off,
                   "{\"run_id\": %lld, \"state\": \"%s\", \"agent\": "
                   "{\"goal\": \"%s\", \"instance\": %d, \"fleet\": %d, "

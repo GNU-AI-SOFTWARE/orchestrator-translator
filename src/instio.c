@@ -459,21 +459,6 @@ orc_instio_set_nodes (struct orc_instio *io, int nodes)
   io->nodes = nodes;
 }
 
-int
-orc_inst_node_of (const struct orc_instio *io, int id)
-{
-  int per_node;
-
-  if (id < 1)
-    return 0;
-  if (io->nodes <= 1)
-    return 0;
-  per_node = ORC_MAX_INSTANCES / io->nodes;
-  if (per_node < 1)
-    per_node = 1;
-  return (id - 1) / per_node;
-}
-
 void
 orc_instio_set_fleet (struct orc_instio *io, int fleet)
 {

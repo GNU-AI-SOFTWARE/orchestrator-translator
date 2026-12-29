@@ -70,11 +70,6 @@ parse_descriptor (struct scanner *sc, struct orc_request *req)
       key = parse_string (sc, &keylen);
       if (key == NULL || keylen >= sizeof keybuf)
         {
-          if (sc->err == 0)
-            {
-              req->invalid = ORC_INVALID_JSON;
-              return -1;
-            }
           req->invalid = ORC_INVALID_JSON;
           return -1;
         }

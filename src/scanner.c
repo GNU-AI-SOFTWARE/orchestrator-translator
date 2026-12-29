@@ -352,3 +352,87 @@ copy_raw (struct scanner *sc, size_t start, size_t end)
   p[end - start] = '\0';
   return p;
 }
+
+/* ---------------------------------------------------------------------
+ *  UTF-8 sequence length and JSON string escaping (shared helpers).
+ * ------------------------------------------------------------------- */
+
+/* utf8_seq_len — length (1..4) of the valid UTF-8 sequence starting
+ * at P, or 0 when P does not start one (invalid lead byte, bad
+ * continuation, overlong form, surrogate, > U+10FFFF).  Reads never
+ * go past the NUL terminator: every continuation check short-circuits
+ * on the NUL. */
+int
+utf8_seq_len (const unsigned char *p)
+{
+  unsigned char c = p[0];
+
+  if (c < 0x80)
+    return 1;
+  if (c >= 0xC2 && c <= 0xDF)
+    return (p[1] & 0xC0) == 0x80 ? 2 : 0;
+  if (c == 0xE0)
+    return (p[1] >= 0xA0 && p[1] <= 0xBF && (p[2] & 0xC0) == 0x80) ? 3 : 0;
+  if (c >= 0xE1 && c <= 0xEC)
+    return ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) ? 3 : 0;
+  if (c == 0xED)                       /* exclude surrogates U+D800..DFFF */
+    return (p[1] >= 0x80 && p[1] <= 0x9F && (p[2] & 0xC0) == 0x80) ? 3 : 0;
+  if (c >= 0xEE && c <= 0xEF)
+    return ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) ? 3 : 0;
+  if (c == 0xF0)
+    return (p[1] >= 0x90 && p[1] <= 0xBF && (p[2] & 0xC0) == 0x80
+            && (p[3] & 0xC0) == 0x80) ? 4 : 0;
+  if (c >= 0xF1 && c <= 0xF3)
+    return ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80
+            && (p[3] & 0xC0) == 0x80) ? 4 : 0;
+  if (c == 0xF4)                       /* exclude > U+10FFFF */
+    return (p[1] >= 0x80 && p[1] <= 0x8F && (p[2] & 0xC0) == 0x80
+            && (p[3] & 0xC0) == 0x80) ? 4 : 0;
+  return 0;
+}
+
+/* json_escape — IN into OUT as the body of a JSON string (no
+ * surrounding quotes), bounded by CAP and always NUL-terminated.
+ * SECURITY: bytes that do not form a valid UTF-8 sequence become
+ * \uFFFD (escaped) — echoing them raw would make the response line
+ * invalid UTF-8/JSON. */
+void
+json_escape (const char *in, char *out, size_t cap)
+{
+  size_t n = 0;
+
+  for (const unsigned char *p = (const unsigned char *) in;
+       *p != '\0' && n + 7 < cap; p++)
+    {
+      unsigned char c = *p;
+
+      switch (c)
+        {
+        case '"':  out[n++] = '\\'; out[n++] = '"';  break;
+        case '\\': out[n++] = '\\'; out[n++] = '\\'; break;
+        case '\n': out[n++] = '\\'; out[n++] = 'n';  break;
+        case '\r': out[n++] = '\\'; out[n++] = 'r';  break;
+        case '\t': out[n++] = '\\'; out[n++] = 't';  break;
+        default:
+          if (c < 0x20)
+            n += (size_t) snprintf (out + n, cap - n, "\\u%04x", c);
+          else if (c < 0x80)
+            out[n++] = (char) c;
+          else
+            {
+              int sl = utf8_seq_len (p);
+
+              if (sl > 0 && n + (size_t) sl + 1 < cap)
+                {
+                  memcpy (out + n, p, (size_t) sl);
+                  n += (size_t) sl;
+                  p += sl - 1;
+                }
+              else
+                n += (size_t) snprintf (out + n, cap - n, "\\uFFFD");
+            }
+          break;
+        }
+    }
+  out[n] = '\0';
+}
