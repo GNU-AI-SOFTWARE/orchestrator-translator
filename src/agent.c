@@ -354,15 +354,32 @@ agent_exec_tool (struct orc_instio *io, struct orc_storage *st,
        * engine's transport (io->base: the dir: directory or the
        * node:/llm mount prefix) — the old check accepted ANY
        * absolute path, i.e. an arbitrary file read.  ".." is
-       * rejected as well: it would escape the prefix. */
-      if (node[0] != '/' || path_has_dotdot (node)
-          || strncmp (node, io->base, strlen (io->base)) != 0)
-        {
-          snprintf (res, res_cap,
-                    "{\"error\": \"node must be under the instance"
-                    " tree\"}");
-          return -1;
-        }
+       * rejected as well: it would escape the prefix.  The prefix
+       * match must also stop at a component boundary: "/llm" must
+       * not match "/llmfoo" (base + '/', base itself, a trailing-"/"
+       * base as in dir mode, or the numeric instance id suffix). */
+      {
+        size_t bl = strlen (io->base);
+        const char *rest = node + bl;
+        bool digits = rest[0] != '\0';
+
+        for (const char *p = rest; *p != '\0'; p++)
+          if (*p < '0' || *p > '9')
+            {
+              digits = false;
+              break;
+            }
+        if (node[0] != '/' || path_has_dotdot (node)
+            || strncmp (node, io->base, bl) != 0
+            || !(node[bl] == '\0' || node[bl] == '/'
+                 || (bl > 0 && io->base[bl - 1] == '/') || digits))
+          {
+            snprintf (res, res_cap,
+                      "{\"error\": \"node must be under the instance"
+                      " tree\"}");
+            return -1;
+          }
+      }
       {
         /* SECURITY: O_NOFOLLOW — a symlink at NODE (even under the
          * instance tree) must never be followed: without it open(2)
@@ -433,7 +450,9 @@ agent_exec_tool (struct orc_instio *io, struct orc_storage *st,
             return -1;
           }
         {
-          int fd = open (path, O_RDONLY);
+          /* SECURITY: O_NOFOLLOW — a symlink at PATH (under /web)
+           * must never be followed to an arbitrary target. */
+          int fd = open (path, O_RDONLY | O_NOFOLLOW);
           ssize_t r;
 
           if (fd < 0)

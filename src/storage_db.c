@@ -27,6 +27,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -238,8 +239,27 @@ orc_db_close (struct orc_db *db)
       if (db->pid > 0)
         {
           int status;
+          int i;
 
-          waitpid (db->pid, &status, 0);
+          /* Bounded reap: poll with WNOHANG up to ~1 s, then SIGKILL
+           * and poll ~0.5 s more — an unbounded waitpid(0) could
+           * hang shutdown forever on a wedged child. */
+          for (i = 0; i < 100; i++)
+            {
+              if (waitpid (db->pid, &status, WNOHANG) == db->pid)
+                break;
+              usleep (10000);
+            }
+          if (i == 100)
+            {
+              kill (db->pid, SIGKILL);
+              for (i = 0; i < 50; i++)
+                {
+                  if (waitpid (db->pid, &status, WNOHANG) == db->pid)
+                    break;
+                  usleep (10000);
+                }
+            }
         }
     }
   db->fd = -1;

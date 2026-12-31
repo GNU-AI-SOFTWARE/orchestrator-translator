@@ -30,7 +30,6 @@
  *    - no copy into a fixed buffer without a prior length check.
  * ---------------------------------------------------------------------
  */
-#include "contract.h"
 #include "contract_internal.h"
 #include "scheme.h"
 

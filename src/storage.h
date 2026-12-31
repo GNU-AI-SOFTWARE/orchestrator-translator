@@ -15,6 +15,7 @@
 #ifndef ORC_STORAGE_H
 #define ORC_STORAGE_H
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -137,11 +138,16 @@ enum orc_storage_status orc_storage_select_desc (struct orc_storage *st,
 /* --- In-memory backend introspection (unit tests only) ------------- */
 struct orc_mem_state
   {
-    int n_runs;
-    int n_instances;
-    int n_incidents;
-    int n_training;
-    long long last_run_id;
+    /* Atomic counters: the scheduler journals incidents from the worker
+     * thread while the command thread reads the state — plain ints
+     * were a C11 data race (TSan).  The row writes that precede a
+     * counter increment are ordered by the seq_cst increment, so
+     * readers that take the counter first are safe. */
+    _Atomic int n_runs;
+    _Atomic int n_instances;
+    _Atomic int n_incidents;
+    _Atomic int n_training;
+    _Atomic long long last_run_id;
     struct
       {
         char descriptor[512];
@@ -163,7 +169,7 @@ struct orc_mem_state
         double weight;
         long long version;
       } aggregator[64];
-    int n_aggregator;
+    _Atomic int n_aggregator;
     struct
       {
         long long run_id;

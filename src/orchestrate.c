@@ -46,9 +46,6 @@
  *    - the worker receives a heap COPY of the descriptor (eng.pending
  *      is reused by the next command) ;
  *    - do_replay / do_canary write the response slot under eng.lock.
- *
- *  Traps fixed after audit: double unlock in do_replay,
- *  unlock without lock, slot writes outside the lock in do_canary.
  * ---------------------------------------------------------------------
  */
 #define _GNU_SOURCE 1        /* PTHREAD_MUTEX_RECURSIVE for eng.lock */
@@ -125,6 +122,10 @@ static struct
      * to its 60 s deadline cap, so it must NOT run under eng.lock —
      * a dedicated mutex keeps status & co. answering meanwhile. */
     pthread_mutex_t agent_lock;
+    /* Serializes run_worker invocations so the worker's static
+     * desc/sched buffers can never overlap (recovery + spool replay
+     * may spawn a second worker while one is live). */
+    pthread_mutex_t worker_lock;
     int n_instances;
     struct
       {
@@ -275,7 +276,8 @@ build_status_into (char *buf, size_t cap)
 
   w = snprintf (buf, cap, "{\"run_id\": %lld, \"state\": \"%s\", \"nodes\": %d,"
                " \"queue_len\": %d, \"online\": %d, \"instances\": [",
-               eng.run_id, state, io_nodes () > 0 ? io_nodes () : 1,
+               __atomic_load_n (&eng.run_id, __ATOMIC_RELAXED), state,
+               io_nodes () > 0 ? io_nodes () : 1,
                eng.queue_len, io_online ());
   if (w < 0 || (size_t) w >= cap)
     return 0;
@@ -357,7 +359,7 @@ build_result_into (char *buf, size_t cap)
                         "{\"run_id\": %lld, \"state\": \"%s\","
                         " \"aggregate_strategy\": \"%s\","
                         " \"output\": \"\", \"confidence\": 0}",
-                        eng.run_id,
+                        __atomic_load_n (&eng.run_id, __ATOMIC_RELAXED),
                         eng.run_state == RUN_RUNNING ? "running"
                         : eng.run_state == RUN_CANCELLED ? "cancelled"
                         : "failed",
@@ -375,7 +377,8 @@ build_result_into (char *buf, size_t cap)
                 "{\"run_id\": %lld, \"state\": \"done\","
                 " \"aggregate_strategy\": \"%s\","
                 " \"output\": \"%s\", \"confidence\": %.3f}",
-                eng.run_id, eng.strategy, outbuf, eng.agg.confidence);
+                __atomic_load_n (&eng.run_id, __ATOMIC_RELAXED),
+                eng.strategy, outbuf, eng.agg.confidence);
   return w > 0 && (size_t) w < cap ? (size_t) w : 0;
 }
 
@@ -443,9 +446,9 @@ start_queued_head (void)
   ensure_online (next.instances);      /* phase 4.3 */
   eng.pending = next;
   eng.has_run = true;
-  eng.run_id = nid;
+  __atomic_store_n (&eng.run_id, nid, __ATOMIC_RELAXED);
   eng.run_state = RUN_RUNNING;
-  eng.cancel_run_id = 0;
+  __atomic_store_n (&eng.cancel_run_id, 0, __ATOMIC_RELAXED);
   eng.n_instances = next.instances;
   eng.n_ok = 0;
   strcpy (eng.strategy, next.aggregate);
@@ -499,6 +502,12 @@ run_worker (void *arg)
   static struct orc_descriptor desc;
   struct orc_descriptor *heap_arg = arg;
 
+  /* worker_lock serializes workers: crash recovery (start_queued_head
+   * from orc_engine_recover) can spawn a worker while the spool-replay
+   * worker is still draining — the static desc/sched below are
+   * process-wide, so two live workers must never overlap them. */
+  pthread_mutex_lock (&eng.worker_lock);
+
   if (heap_arg)
     {
       desc = *heap_arg;
@@ -511,7 +520,13 @@ run_worker (void *arg)
   long long run_id;
 
   pthread_mutex_lock (&eng.lock);
-  run_id = eng.run_id;
+  if (!eng.has_run)        /* stale worker spawned by recovery overlap */
+    {
+      pthread_mutex_unlock (&eng.lock);
+      pthread_mutex_unlock (&eng.worker_lock);
+      return NULL;
+    }
+  run_id = __atomic_load_n (&eng.run_id, __ATOMIC_RELAXED);
   pthread_mutex_unlock (&eng.lock);
 
   /* Deliberately NO io_lock across the whole scheduler pass: holding it
@@ -530,6 +545,7 @@ run_worker (void *arg)
       build_result ();
       pthread_mutex_unlock (&eng.lock);
       start_queued_head ();
+      pthread_mutex_unlock (&eng.worker_lock);
       return NULL;
     }
 
@@ -546,11 +562,12 @@ run_worker (void *arg)
       orc_storage_write_incident (eng.storage, &inc, NULL);
       pthread_mutex_lock (&eng.lock);
       eng.run_state = RUN_CANCELLED;
-      eng.cancel_run_id = 0;
+      __atomic_store_n (&eng.cancel_run_id, 0, __ATOMIC_RELAXED);
       eng.idle_since = time (NULL);
       build_result ();
       pthread_mutex_unlock (&eng.lock);
       start_queued_head ();
+      pthread_mutex_unlock (&eng.worker_lock);
       return NULL;
     }
 
@@ -596,6 +613,7 @@ run_worker (void *arg)
   eng.idle_since = time (NULL);
   pthread_mutex_unlock (&eng.lock);
   start_queued_head ();
+  pthread_mutex_unlock (&eng.worker_lock);
   return NULL;
 }
 
@@ -659,7 +677,7 @@ submit_run (const struct orc_descriptor *desc)
       eng.runs_rejected_busy++;
       w = snprintf (eng.slot, sizeof eng.slot,
                     "{\"busy\": true, \"run_id\": %lld, \"state\": \"running\"}",
-                    eng.run_id);
+                    __atomic_load_n (&eng.run_id, __ATOMIC_RELAXED));
       eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
                        ? (size_t) w : 0;
       pthread_mutex_unlock (&eng.lock);
@@ -703,7 +721,7 @@ submit_run (const struct orc_descriptor *desc)
   /* phase 4.3: the fleet scales up to the run's instance count */
   ensure_online (desc->instances);
   eng.has_run = true;
-  eng.run_id = run_id;
+  __atomic_store_n (&eng.run_id, run_id, __ATOMIC_RELAXED);
   eng.run_state = RUN_RUNNING;
   eng.n_instances = desc->instances;
   eng.n_ok = 0;
@@ -1620,7 +1638,8 @@ do_history (void)
 
   w = snprintf (eng.slot, sizeof eng.slot,
                 "{\"command\": \"history\", \"run_id\": %lld, "
-                "\"topologies\": [", eng.run_id);
+                "\"topologies\": [",
+                __atomic_load_n (&eng.run_id, __ATOMIC_RELAXED));
   if (w < 0 || (size_t) w >= sizeof eng.slot)
     {
       eng.slot_len = 0;
@@ -1661,8 +1680,16 @@ do_history (void)
 static void
 do_replay (long long run_id)
 {
-  /* a3_rows/a3_scratch are shared with the worker thread: the
-     select+scan head runs under eng.lock (order eng.lock -> storage). */
+  /* Private buffers: a3_rows/a3_scratch are shared with the worker
+   * thread (persist_scored_instances & co. run WITHOUT eng.lock), so
+   * the unlocked replay section below must not touch them.  replay_lock
+   * serializes concurrent replay commands against each other. */
+  static pthread_mutex_t replay_lock = PTHREAD_MUTEX_INITIALIZER;
+  static char r_rows[256u * 1024u];
+  static char r_scratch[256u * 1024u];
+
+  pthread_mutex_lock (&replay_lock);
+  /* the select+scan head runs under eng.lock (order eng.lock -> storage) */
   pthread_mutex_lock (&eng.lock);
     char idbuf[24];
     long count = 0;
@@ -1680,7 +1707,7 @@ do_replay (long long run_id)
 
     snprintf (idbuf, sizeof idbuf, "%lld", run_id);
     st = orc_storage_select (eng.storage, "runs", "id", idbuf, 1,
-                             a3_rows, sizeof a3_rows, &count);
+                             r_rows, sizeof r_rows, &count);
     if (st != ORC_ST_OK)
       {
         w = snprintf (eng.slot, sizeof eng.slot,
@@ -1692,8 +1719,8 @@ do_replay (long long run_id)
       }
 
     /* First row: extract the descriptor (and the strategy). */
-    scan_init (&sc, a3_rows, strlen (a3_rows), a3_scratch,
-               sizeof a3_scratch);
+    scan_init (&sc, r_rows, strlen (r_rows), r_scratch,
+               sizeof r_scratch);
     skip_ws (&sc);
     if (peek (&sc) == '{')
       next (&sc);
@@ -1746,8 +1773,8 @@ do_replay (long long run_id)
       }
 
     /* Parse the stored descriptor. */
-    scan_init (&sc, a3_desc, strlen (a3_desc), a3_scratch,
-               sizeof a3_scratch);
+    scan_init (&sc, a3_desc, strlen (a3_desc), r_scratch,
+               sizeof r_scratch);
     memset (&req2, 0, sizeof req2);
     if (parse_descriptor (&sc, &req2) < 0)
       {
@@ -1775,7 +1802,8 @@ do_replay (long long run_id)
       eng.runs_rejected_busy++;
       w = snprintf (eng.slot, sizeof eng.slot,
                     "{\"busy\": true, \"run_id\": %lld, "
-                    "\"state\": \"running\"}", eng.run_id);
+                    "\"state\": \"running\"}",
+                    __atomic_load_n (&eng.run_id, __ATOMIC_RELAXED));
       eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
                        ? (size_t) w : 0;
       goto r_unlock;
@@ -1796,6 +1824,7 @@ do_replay (long long run_id)
       slot_set (orc_response_invalid (eng.slot, sizeof eng.slot,
                                        ORC_INVALID_VALUE, "transport"));
       pthread_mutex_unlock (&eng.lock);
+      pthread_mutex_unlock (&replay_lock);
       return;
     }
 
@@ -1815,6 +1844,7 @@ do_replay (long long run_id)
       eng.slot_len = w > 0 && (size_t) w < sizeof eng.slot
                        ? (size_t) w : 0;
       pthread_mutex_unlock (&eng.lock);
+      pthread_mutex_unlock (&replay_lock);
       return;
     }
 
@@ -1831,11 +1861,11 @@ do_replay (long long run_id)
 
     memset (&hist, 0, sizeof hist);
     st = orc_storage_select (eng.storage, "run_instances", "run_id",
-                             idbuf, 4096, a3_rows, sizeof a3_rows,
+                             idbuf, 4096, r_rows, sizeof r_rows,
                              &count);
     if (st == ORC_ST_OK)
       {
-        scan_init (&sc, a3_rows, strlen (a3_rows), eng_scratch,
+        scan_init (&sc, r_rows, strlen (r_rows), eng_scratch,
                    sizeof eng_scratch);
         while (sc.pos < sc.len && hist.n < ORC_MAX_INSTANCES)
           {
@@ -1899,8 +1929,8 @@ do_replay (long long run_id)
                 struct scanner sc2;
                 int nn = 0;
 
-                scan_init (&sc2, outraw, strlen (outraw), a3_scratch,
-                           sizeof a3_scratch);
+                scan_init (&sc2, outraw, strlen (outraw), r_scratch,
+                           sizeof r_scratch);
                 next (&sc2);            /* '[' */
                 while (nn < ORC_MAX_OUTPUT)
                   {
@@ -1968,10 +1998,12 @@ do_replay (long long run_id)
                      ? (size_t) w : 0;
     pthread_mutex_unlock (&eng.lock);
   }
+  pthread_mutex_unlock (&replay_lock);
   return;
 
  r_unlock:
   pthread_mutex_unlock (&eng.lock);
+  pthread_mutex_unlock (&replay_lock);
 
 }
 
@@ -2160,7 +2192,8 @@ do_metrics (void)
   M ("gnuai_models_total %ld\n", models);
   M ("# HELP gnuai_current_run_id Current run id\n"
      "# TYPE gnuai_current_run_id gauge\n");
-  M ("gnuai_current_run_id %lld\n", eng.run_id);
+  M ("gnuai_current_run_id %lld\n",
+     __atomic_load_n (&eng.run_id, __ATOMIC_RELAXED));
   M ("# HELP gnuai_instances_online Instances of the last run\n"
      "# TYPE gnuai_instances_online gauge\n");
   M ("gnuai_instances_online %d\n", eng.n_instances);
@@ -2395,7 +2428,6 @@ do_shard_llm (const struct orc_request *req)
           }
         pos++;
       }
-    n_ids -= 0;
     /* decode the generated ids through the first shard */
     {
       /* SECURITY: the buffer must hold every id (prompt + generated),
@@ -2872,9 +2904,12 @@ do_conversation (const struct orc_request *req)
     }
 
   /* Archive the whole conversation in /db (training_data), checksum
-   * over the transcript only: re-running the same conversation dedups. */
+   * over the transcript only: re-running the same conversation dedups.
+   * 64 KiB: static, never on the stack — this handler runs on the netfs
+   * demuxer thread (small stack on Hurd) and holds eng.lock throughout,
+   * so a static is serialized. */
   {
-    char content[64 * 1024 + 128];
+    static char content[64 * 1024 + 128];
     char url[64];
     char sum[65];
     struct orc_training_row row;
@@ -3097,7 +3132,10 @@ do_canary (const struct orc_request *req)
     }
   /* persist the canary probe as its own 1-instance run row */
   {
-    char craw[ORC_MAX_LINE];
+    /* 64 KiB: static, never on the stack (small Hurd demuxer stack);
+     * do_canary runs under eng.lock (see the dispatch), so the static
+     * is serialized. */
+    static char craw[ORC_MAX_LINE];
     char mesc[sizeof req->model * 6 + 1];
     int cw;
 
@@ -3393,9 +3431,10 @@ do_cancel (long long run_id)
         pthread_mutex_unlock (&eng.lock);
         return;
       }
-  if (eng.has_run && eng.run_state == RUN_RUNNING && eng.run_id == run_id)
+  if (eng.has_run && eng.run_state == RUN_RUNNING
+      && __atomic_load_n (&eng.run_id, __ATOMIC_RELAXED) == run_id)
     {
-      eng.cancel_run_id = run_id;
+      __atomic_store_n (&eng.cancel_run_id, run_id, __ATOMIC_RELAXED);
       w = snprintf (eng.slot, sizeof eng.slot,
                     "{\"command\": \"cancel\", \"run_id\": %lld, "
                     "\"state\": \"cancel-requested\"}", run_id);
@@ -3611,13 +3650,22 @@ orc_engine_recover (void)
   if (!eng.valid || eng.storage == NULL)
     return 0;
 
+  /* The queue is shared with a draining worker (its start_queued_head
+   * takes eng.lock): recovery must hold eng.lock too, or the re-enqueue
+   * below races the worker's pop.  Recursive, so the start_queued_head
+   * call at the end is fine. */
+  pthread_mutex_lock (&eng.lock);
+
   /* Most recent runs first: a run interrupted by the crash is always
    * among the newest rows, never hidden behind old history (the /db
    * select supports "order": "id DESC" since the 4.5 robustness pass). */
   st = orc_storage_select_desc (eng.storage, "runs", NULL, NULL, 128,
                                 rows, sizeof rows, &count);
   if (st != ORC_ST_OK)
-    return 0;                         /* empty or transport: nothing */
+    {
+      pthread_mutex_unlock (&eng.lock);
+      return 0;                       /* empty or transport: nothing */
+    }
 
   {
     struct scanner sc;
@@ -3721,6 +3769,7 @@ orc_engine_recover (void)
   if (recovered > 0
       && !(eng.has_run && eng.run_state == RUN_RUNNING))
     start_queued_head ();
+  pthread_mutex_unlock (&eng.lock);
   return recovered;
 }
 
@@ -3740,12 +3789,31 @@ orc_engine_init (const struct orc_config *cfg)
   orc_instio_set_fleet (&eng.io, cfg->fleet > 0 ? cfg->fleet : ORC_MAX_INSTANCES);
   if (orc_storage_open (&eng.storage, cfg->storage, cfg->conninfo) < 0)
     return -1;
+  /* The locks MUST exist before the spool replay: replay_pending_spool
+   * feeds command lines through orc_engine_process_line, which takes
+   * eng.lock (a run can spawn a worker thread that locks it too).
+   * Recursive: synchronous command handlers (conversation, shard) hold
+   * eng.lock around their whole multi-round loop while their helpers
+   * (persist_scored_instances, autolearn_feedback, update_aggregator_state)
+   * take it again — a plain mutex deadlocked there.  Lock order stays
+   * eng.lock -> storage, never the reverse. */
+  {
+    pthread_mutexattr_t attr;
+
+    pthread_mutexattr_init (&attr);
+    pthread_mutexattr_settype (&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init (&eng.lock, &attr);
+    pthread_mutex_init (&eng.io_lock, &attr);
+    pthread_mutexattr_destroy (&attr);
+    pthread_mutex_init (&eng.agent_lock, NULL);
+    pthread_mutex_init (&eng.worker_lock, NULL);
+  }
   replay_pending_spool ();   /* chaos: runs spooled while /db was down */
   eng.valid = true;
   eng.has_run = false;
   eng.run_state = RUN_IDLE;
   eng.queue_len = 0;
-  eng.cancel_run_id = 0;
+  __atomic_store_n (&eng.cancel_run_id, 0, __ATOMIC_RELAXED);
   /* phase 4.3: autoscaling defaults */
   eng.autoscale = cfg->autoscale;
   eng.min_online = cfg->min_online > 0 ? cfg->min_online : 1;
@@ -3768,22 +3836,6 @@ orc_engine_init (const struct orc_config *cfg)
   eng.autolearn = false;
   eng.autolearn_threshold = 0.8;
   eng.autolearn_count = 0;
-  /* Recursive: synchronous command handlers (conversation, shard) hold
-   * eng.lock around their whole multi-round loop while their helpers
-   * (persist_scored_instances, autolearn_feedback, update_aggregator_state)
-   * take it again — a plain mutex deadlocked there.  Lock order stays
-   * eng.lock -> storage, never the reverse. */
-  {
-    pthread_mutexattr_t attr;
-
-    pthread_mutexattr_init (&attr);
-    pthread_mutexattr_settype (&attr, PTHREAD_MUTEX_RECURSIVE);
-    pthread_mutex_init (&eng.lock, &attr);
-    pthread_mutex_init (&eng.io_lock, &attr);
-    pthread_mutexattr_destroy (&attr);
-    pthread_mutex_init (&eng.agent_lock, NULL);
-  }
-
   /* Phase 4.2: resume after a crash — re-enqueue the runs /db says
    * were submitted but never completed, then start the head. */
   orc_engine_recover ();
@@ -3855,6 +3907,7 @@ static void
 replay_pending_spool (void)
 {
   char line[ORC_MAX_LINE + 1];
+  bool all_ok = true;
   FILE *f = fopen (spool_path (), "r");
 
   if (f == NULL)
@@ -3866,15 +3919,20 @@ replay_pending_spool (void)
 
       while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
         line[--n] = '\0';
-      if (n > 0)
-        orc_engine_process_line (line, n);
+      if (n > 0 && orc_engine_process_line (line, n) != 0)
+        all_ok = false;     /* still transport-failing: keep the line */
     }
   replaying_spool = false;
   fclose (f);
-  /* storage answered for every replayed line: the spool is drained */
-  f = fopen (spool_path (), "w");
-  if (f != NULL)
-    fclose (f);
+  /* Truncate the spool ONLY when every replayed line was persisted —
+   * a line whose write still failed must survive for the next boot,
+   * otherwise the run is lost. */
+  if (all_ok)
+    {
+      f = fopen (spool_path (), "w");
+      if (f != NULL)
+        fclose (f);
+    }
 }
 
 int
@@ -4018,10 +4076,12 @@ orc_engine_process_line (const char *line, size_t len)
       return 0;
 
     case ORC_CMD_CANARY:
-      /* Synchronous meta-operation, like conversation: NO lock here —
-       * the helpers it calls (persist_scored_instances) take
-       * eng.lock themselves. */
+      /* Synchronous meta-operation, like conversation: under eng.lock
+       * (recursive — the helpers take it again) so the static craw[]
+       * buffer is serialized against concurrent commands. */
+      pthread_mutex_lock (&eng.lock);
       do_canary (&req);
+      pthread_mutex_unlock (&eng.lock);
       return 0;
 
     case ORC_CMD_SPEC:

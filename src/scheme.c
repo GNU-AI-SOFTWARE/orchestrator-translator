@@ -24,6 +24,7 @@
 #include "contract_internal.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -510,7 +511,12 @@ s_fail (struct orc_request *req, enum orc_invalid why, const char *detail)
 static bool
 s_num_int (struct sval v, long long *out)
 {
-  if (v.kind != SVAL_NUM || v.num != (double) (long long) v.num)
+  /* Range-check BEFORE the cast: (long long) on a double outside
+   * [-2^63, 2^63-1] (e.g. 1e300) is undefined behavior (UBSan:
+   * float-cast-overflow).  9.2e18 stays strictly inside the range. */
+  if (v.kind != SVAL_NUM || !isfinite (v.num)
+      || fabs (v.num) >= 9.2e18
+      || v.num != (double) (long long) v.num)
     return false;
   *out = (long long) v.num;
   return true;

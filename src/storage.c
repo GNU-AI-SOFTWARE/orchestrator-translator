@@ -13,6 +13,7 @@
 #include "storage.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,10 @@
 struct orc_storage
   {
     int mode;                       /* 0 = mem, 1 = db */
+    pthread_mutex_t lock;           /* serializes the mem backend: the
+                                     * scheduler writes incidents from
+                                     * the worker thread while the command
+                                     * thread writes under eng.lock */
     struct orc_mem_state mem;
     struct orc_db db;               /* db mode handle */
   };
@@ -35,6 +40,7 @@ orc_storage_open (struct orc_storage **out, const char *spec,
   if (st == NULL)
     return -1;
   st->mode = 0;
+  pthread_mutex_init (&st->lock, NULL);
 
   if (spec != NULL && strcmp (spec, "mem") == 0)
     {
@@ -65,6 +71,7 @@ orc_storage_close (struct orc_storage *st)
     return;
   if (st->mode == 1)
     orc_db_close (&st->db);
+  pthread_mutex_destroy (&st->lock);
   free (st);
 }
 
@@ -111,7 +118,6 @@ mem_write_instance (struct orc_storage *st, const struct orc_inst_row *row,
   m->instances[m->n_instances].has_score = row->has_score;
   m->instances[m->n_instances].score = row->score;
   m->n_instances++;
-  m->instances[m->n_instances - 1].run_id = row->run_id;
   *id = m->n_instances;
   return ORC_ST_OK;
 }
@@ -377,9 +383,15 @@ enum orc_storage_status
 orc_storage_write_run (struct orc_storage *st,
                       const struct orc_run_row *row, long long *id)
 {
+  enum orc_storage_status r;
+
+  pthread_mutex_lock (&st->lock);
   if (st->mode == 1)
-    return orc_db_write_run (&st->db, row, id);
-  return mem_write_run (st, row, id);
+    r = orc_db_write_run (&st->db, row, id);
+  else
+    r = mem_write_run (st, row, id);
+  pthread_mutex_unlock (&st->lock);
+  return r;
 }
 
 enum orc_storage_status
@@ -387,19 +399,34 @@ orc_storage_write_instance (struct orc_storage *st,
                             const struct orc_inst_row *row,
                             long long *id)
 {
+  enum orc_storage_status r;
+
+  pthread_mutex_lock (&st->lock);
   if (st->mode == 1)
-    return orc_db_write_instance (&st->db, row, id);
-  return mem_write_instance (st, row, id);
+    r = orc_db_write_instance (&st->db, row, id);
+  else
+    r = mem_write_instance (st, row, id);
+  pthread_mutex_unlock (&st->lock);
+  return r;
 }
 
+/* The scheduler journals incidents from the worker thread (no eng.lock
+ * there by design), while do_cancel writes them under eng.lock — the
+ * mem backend is plain memory, so the incident path needs st->lock. */
 enum orc_storage_status
 orc_storage_write_incident (struct orc_storage *st,
                             const struct orc_incident_row *row,
                             long long *id)
 {
+  enum orc_storage_status r;
+
+  pthread_mutex_lock (&st->lock);
   if (st->mode == 1)
-    return orc_db_write_incident (&st->db, row, id);
-  return mem_write_incident (st, row, id);
+    r = orc_db_write_incident (&st->db, row, id);
+  else
+    r = mem_write_incident (st, row, id);
+  pthread_mutex_unlock (&st->lock);
+  return r;
 }
 
 enum orc_storage_status
@@ -407,9 +434,15 @@ orc_storage_write_training (struct orc_storage *st,
                             const struct orc_training_row *row,
                             long long *id)
 {
+  enum orc_storage_status r;
+
+  pthread_mutex_lock (&st->lock);
   if (st->mode == 1)
-    return orc_db_write_training (&st->db, row, id);
-  return mem_write_training (st, row, id);
+    r = orc_db_write_training (&st->db, row, id);
+  else
+    r = mem_write_training (st, row, id);
+  pthread_mutex_unlock (&st->lock);
+  return r;
 }
 
 enum orc_storage_status
@@ -417,9 +450,15 @@ orc_storage_write_aggregator (struct orc_storage *st,
                               const struct orc_aggregator_row *row,
                               long long *id)
 {
+  enum orc_storage_status r;
+
+  pthread_mutex_lock (&st->lock);
   if (st->mode == 1)
-    return orc_db_write_aggregator (&st->db, row, id);
-  return mem_write_aggregator (st, row, id);
+    r = orc_db_write_aggregator (&st->db, row, id);
+  else
+    r = mem_write_aggregator (st, row, id);
+  pthread_mutex_unlock (&st->lock);
+  return r;
 }
 
 static enum orc_storage_status
@@ -428,11 +467,17 @@ orc_storage_select_v (struct orc_storage *st, const char *table,
                       long limit, bool order_desc,
                       char *out, size_t cap, long *count)
 {
+  enum orc_storage_status r;
+
+  pthread_mutex_lock (&st->lock);
   if (st->mode == 1)
-    return orc_db_select (&st->db, table, where_col, where_val, limit,
-                          order_desc, out, cap, count);
-  return mem_select (st, table, where_col, where_val, limit, order_desc,
-                     out, cap, count);
+    r = orc_db_select (&st->db, table, where_col, where_val, limit,
+                       order_desc, out, cap, count);
+  else
+    r = mem_select (st, table, where_col, where_val, limit, order_desc,
+                    out, cap, count);
+  pthread_mutex_unlock (&st->lock);
+  return r;
 }
 
 enum orc_storage_status
