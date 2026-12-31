@@ -810,8 +810,12 @@ find_httpfs (void)
 
   if (eng_cfg.httpfs != NULL && eng_cfg.httpfs[0] != '\0')
     return eng_cfg.httpfs;
+  /* Env overrides are honored only for non-root: a root translator
+     must not execute an attacker-controlled binary path from its
+     environment. */
   env = getenv ("HTTPFS_BIN");
-  if (env != NULL && env[0] != '\0' && access (env, X_OK) == 0)
+  if (env != NULL && env[0] != '\0' && geteuid () != 0
+      && access (env, X_OK) == 0)
     return env;
   if (access ("/root/src/httpfs-translator/src/httpfs", X_OK) == 0)
     return "/root/src/httpfs-translator/src/httpfs";
@@ -3895,9 +3899,22 @@ spool_pending_line (const char *line, size_t len)
   if (stat (spool_path (), &sb) == 0
       && (unsigned long long) sb.st_size >= ORC_SPOOL_MAX)
     return;                     /* spool full: drop, never grow past the cap */
-  f = fopen (spool_path (), "a");
-  if (f == NULL)
-    return;
+  /* 0600: the spool holds raw command lines (runs, training rows) and
+     may sit in a shared location (/tmp fallback) — other users must
+     not read it.  O_EXCL-safe creation is not needed: O_CREAT with
+     mode 0600 still honors an existing file's mode, so also chmod. */
+  {
+    int fd = open (spool_path (), O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd < 0)
+      return;
+    fchmod (fd, 0600);
+    f = fdopen (fd, "a");
+    if (f == NULL)
+      {
+        close (fd);
+        return;
+      }
+  }
   fwrite (line, 1, len, f);
   fputc ('\n', f);
   fclose (f);

@@ -288,7 +288,8 @@ trivfs_S_io_write (struct trivfs_protid *cred,
 
       if (pod->line_len >= ORC_MAX_LINE - 1)
         {
-          orc_engine_process_line (pod->line, ORC_MAX_LINE);
+          pod->line[pod->line_len] = '\0';
+          orc_engine_process_line (pod->line, pod->line_len);
           pod->line_len = 0;      /* answered "toolong" */
           while (i < (size_t) datalen && data[i] != '\n')
             i++;
